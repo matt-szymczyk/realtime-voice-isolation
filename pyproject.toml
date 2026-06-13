@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "realtime-voice-isolation"
+version = "0.1.0"
+description = "Minimal real-time microphone processing prototype with pluggable audio backends."
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = { text = "MIT" }
+authors = [
+  { name = "realtime-voice-isolation contributors" }
+]
+dependencies = [
+  "numpy>=1.26",
+  "sounddevice>=0.4.6"
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0"
+]
+
+[project.scripts]
+rvi = "rvi.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rvi"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
