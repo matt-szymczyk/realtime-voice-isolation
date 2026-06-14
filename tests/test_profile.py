@@ -1,9 +1,16 @@
+import json
 import sys
 from types import SimpleNamespace
 
 import numpy as np
 
-from rvi.profile import create_voice_profile, load_voice_profile, record_enrollment, save_voice_profile
+from rvi.profile import (
+    decode_enrollment_audio,
+    create_voice_profile,
+    load_voice_profile,
+    record_enrollment,
+    save_voice_profile,
+)
 
 
 def test_profile_round_trips(tmp_path) -> None:
@@ -15,9 +22,15 @@ def test_profile_round_trips(tmp_path) -> None:
     loaded = load_voice_profile(path)
 
     assert loaded.version == profile.version
+    assert loaded.version == 2
     assert loaded.samplerate == 48_000
     assert loaded.channels == 1
     assert loaded.features.rms > 0
+    assert loaded.enrollment_audio is not None
+    assert loaded.enrollment_audio.samplerate == 16_000
+    decoded = decode_enrollment_audio(loaded)
+    assert decoded is not None
+    assert decoded.shape == (16_000, 1)
 
 
 def test_profile_handles_empty_audio() -> None:
@@ -26,6 +39,34 @@ def test_profile_handles_empty_audio() -> None:
     assert profile.features.rms == 0.0
     assert profile.features.peak == 0.0
     assert profile.features.duration_seconds == 0.0
+    assert profile.enrollment_audio is not None
+    assert profile.enrollment_audio.sample_count == 0
+
+
+def test_v1_profile_loads_without_enrollment_audio(tmp_path) -> None:
+    payload = {
+        "format": "rvi.voice-profile",
+        "version": 1,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "samplerate": 48_000,
+        "channels": 1,
+        "features": {
+            "rms": 0.1,
+            "peak": 0.2,
+            "zero_crossing_rate": 0.3,
+            "mean_abs": 0.4,
+            "duration_seconds": 1.0,
+        },
+        "enrollment": {"input_device": 3},
+    }
+    path = tmp_path / "v1.rvi"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    profile = load_voice_profile(path)
+
+    assert profile.version == 1
+    assert profile.enrollment_audio is None
+    assert profile.embedding is None
 
 
 def test_record_enrollment_captures_blocks_from_input_stream(monkeypatch) -> None:
@@ -64,3 +105,4 @@ def test_record_enrollment_captures_blocks_from_input_stream(monkeypatch) -> Non
     assert result.input_overflows == 0
     assert result.profile.features.rms > 0
     assert result.profile.enrollment["input_device"] == 3
+    assert result.profile.enrollment_audio is not None

@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from typing import Sequence
 
 from rvi.audio import RealTimePipeline, format_stats, parse_latency
 from rvi.backends import BackendConfig, available_backend_names, create_backend
+from rvi.benchmark import compute_benchmark_metrics, metrics_as_dict, process_audio_offline, write_report
 from rvi.devices import (
     check_audio_settings,
     default_devices,
@@ -17,7 +21,10 @@ from rvi.devices import (
     resolve_input_device,
     resolve_output_device,
 )
-from rvi.profile import load_voice_profile, record_enrollment, save_voice_profile
+from rvi.embedding import compute_ecapa_embedding, gpu_diagnostics
+from rvi.profile import create_voice_profile, decode_enrollment_audio, load_voice_profile, record_enrollment, save_voice_profile
+from rvi.recording import record_audio
+from rvi.wav import read_wav, write_wav
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -45,6 +52,10 @@ def build_parser() -> argparse.ArgumentParser:
     backends = subparsers.add_parser("backends", help="list available processing backends")
     backends.set_defaults(func=cmd_backends)
 
+    doctor_gpu = subparsers.add_parser("doctor-gpu", help="report optional GPU backend setup")
+    doctor_gpu.add_argument("--json", action="store_true", help="print diagnostics as JSON")
+    doctor_gpu.set_defaults(func=cmd_doctor_gpu)
+
     check_settings = subparsers.add_parser(
         "check-settings",
         help="validate selected audio settings without opening a live stream",
@@ -59,7 +70,84 @@ def build_parser() -> argparse.ArgumentParser:
     enroll.add_argument("--samplerate", type=int, default=44_100, help="sample rate")
     enroll.add_argument("--channels", type=int, default=1, help="input channels")
     enroll.add_argument("--blocksize", type=int, default=480, help="audio block size in frames")
+    enroll.add_argument("--embedder", choices=("none", "ecapa"), default="none", help="optional speaker embedder")
+    enroll.add_argument("--device", default="cuda:0", help="model device for optional embedding")
     enroll.set_defaults(func=cmd_enroll)
+
+    profile_from_wav = subparsers.add_parser(
+        "profile-from-wav",
+        help="create a voice profile from a WAV segment",
+    )
+    profile_from_wav.add_argument("--input", required=True, help="input WAV path")
+    profile_from_wav.add_argument("--output", required=True, help="profile path to write")
+    profile_from_wav.add_argument("--start", type=float, default=0.0, help="segment start in seconds")
+    profile_from_wav.add_argument("--duration", type=float, help="segment duration in seconds")
+    profile_from_wav.add_argument("--embedder", choices=("none", "ecapa"), default="ecapa", help="optional speaker embedder")
+    profile_from_wav.add_argument("--device", default="cuda:0", help="model device for optional embedding")
+    profile_from_wav.set_defaults(func=cmd_profile_from_wav)
+
+    capture = subparsers.add_parser("capture", help="record a benchmark room capture to WAV")
+    capture.add_argument("--input", dest="input_device", help="input device index or name substring")
+    capture.add_argument("--duration", type=float, default=30.0, help="recording duration in seconds")
+    capture.add_argument("--output", required=True, help="WAV path to write")
+    capture.add_argument("--noise-seconds", type=float, default=5.0, help="initial noise-only seconds")
+    capture.add_argument("--samplerate", type=int, default=48_000, help="sample rate")
+    capture.add_argument("--channels", type=int, default=1, help="input channels")
+    capture.add_argument("--blocksize", type=int, default=480, help="audio block size in frames")
+    capture.set_defaults(func=cmd_capture)
+
+    process_file = subparsers.add_parser("process-file", help="process a WAV file through a backend")
+    process_file.add_argument("--input", required=True, help="input WAV path")
+    process_file.add_argument("--output", required=True, help="output WAV path")
+    process_file.add_argument("--profile", help="profile path created by `rvi enroll`")
+    process_file.add_argument("--backend", default="passthrough", help="backend name")
+    process_file.add_argument("--blocksize", type=int, default=480, help="offline processing block size")
+    process_file.add_argument("--gain-db", type=float, default=0.0, help="gain-gate gain in dB")
+    process_file.add_argument("--gate-threshold-db", type=float, default=-50.0, help="gain-gate threshold in dBFS")
+    process_file.add_argument("--gate-floor-db", type=float, default=-80.0, help="gain-gate closed level in dB")
+    process_file.add_argument("--chunk-ms", type=float, default=3000.0, help="gpu-cascade chunk size")
+    process_file.add_argument("--overlap-ms", type=float, default=500.0, help="gpu-cascade chunk overlap")
+    process_file.add_argument("--device", default="cuda:0", help="model device for gpu-cascade")
+    process_file.add_argument(
+        "--gpu-no-post-enhance",
+        action="store_true",
+        help="disable post-separation ClearVoice enhancement",
+    )
+    process_file.add_argument(
+        "--gpu-allow-unembedded",
+        action="store_true",
+        help="allow gpu-cascade without ECAPA target selection",
+    )
+    process_file.set_defaults(func=cmd_process_file)
+
+    bench = subparsers.add_parser("bench", help="benchmark one WAV capture across backends")
+    bench.add_argument("--input", required=True, help="input WAV path")
+    bench.add_argument("--profile", help="profile path created by `rvi enroll`")
+    bench.add_argument(
+        "--backends",
+        default="passthrough,gain-gate,gpu-cascade",
+        help="comma-separated backend names",
+    )
+    bench.add_argument("--output-dir", required=True, help="directory for processed WAVs and report JSON")
+    bench.add_argument("--noise-seconds", type=float, default=5.0, help="initial noise-only seconds")
+    bench.add_argument("--blocksize", type=int, default=480, help="offline processing block size")
+    bench.add_argument("--gain-db", type=float, default=0.0, help="gain-gate gain in dB")
+    bench.add_argument("--gate-threshold-db", type=float, default=-50.0, help="gain-gate threshold in dBFS")
+    bench.add_argument("--gate-floor-db", type=float, default=-80.0, help="gain-gate closed level in dB")
+    bench.add_argument("--chunk-ms", type=float, default=3000.0, help="gpu-cascade chunk size")
+    bench.add_argument("--overlap-ms", type=float, default=500.0, help="gpu-cascade chunk overlap")
+    bench.add_argument("--device", default="cuda:0", help="model device for gpu-cascade")
+    bench.add_argument(
+        "--gpu-no-post-enhance",
+        action="store_true",
+        help="disable post-separation ClearVoice enhancement",
+    )
+    bench.add_argument(
+        "--gpu-allow-unembedded",
+        action="store_true",
+        help="allow gpu-cascade without ECAPA target selection",
+    )
+    bench.set_defaults(func=cmd_bench)
 
     run = subparsers.add_parser("run", help="run real-time microphone processing")
     run.add_argument("--input", dest="input_device", help="input device index or name substring")
@@ -77,6 +165,19 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--gain-db", type=float, default=0.0, help="gain-gate gain in dB")
     run.add_argument("--gate-threshold-db", type=float, default=-50.0, help="gain-gate threshold in dBFS")
     run.add_argument("--gate-floor-db", type=float, default=-80.0, help="gain-gate closed level in dB")
+    run.add_argument("--chunk-ms", type=float, default=3000.0, help="gpu-cascade chunk size")
+    run.add_argument("--overlap-ms", type=float, default=500.0, help="gpu-cascade chunk overlap")
+    run.add_argument("--device", default="cuda:0", help="model device for gpu-cascade")
+    run.add_argument(
+        "--gpu-no-post-enhance",
+        action="store_true",
+        help="disable post-separation ClearVoice enhancement",
+    )
+    run.add_argument(
+        "--gpu-allow-unembedded",
+        action="store_true",
+        help="allow gpu-cascade without ECAPA target selection",
+    )
     run.set_defaults(func=cmd_run)
 
     parser.set_defaults(func=cmd_root)
@@ -121,6 +222,28 @@ def cmd_backends(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_doctor_gpu(args: argparse.Namespace) -> int:
+    diagnostics = gpu_diagnostics()
+    if args.json:
+        print(json.dumps(diagnostics, indent=2, sort_keys=True))
+        return 0
+
+    print(f"torch:       {'yes' if diagnostics['torch_installed'] else 'no'}")
+    print(f"torch ver:   {diagnostics['torch_version'] or 'unknown'}")
+    print(f"cuda:        {'yes' if diagnostics['cuda_available'] else 'no'}")
+    print(f"clearvoice:  {'yes' if diagnostics['clearvoice_installed'] else 'no'}")
+    print(f"speechbrain: {'yes' if diagnostics['speechbrain_installed'] else 'no'}")
+    devices = diagnostics.get("cuda_devices") or []
+    if devices:
+        for index, name in enumerate(devices):
+            print(f"gpu {index}:      {name}")
+    if diagnostics["missing"]:
+        print("missing:     " + ", ".join(diagnostics["missing"]))
+    else:
+        print("missing:     none")
+    return 0
+
+
 def cmd_check_settings(args: argparse.Namespace) -> int:
     input_device = resolve_input_device(args.input_device)
     output_device = resolve_output_device(args.output_device)
@@ -155,16 +278,195 @@ def cmd_enroll(args: argparse.Namespace) -> int:
         blocksize=args.blocksize,
         input_device=input_device,
     )
+    profile = result.profile
+    if args.embedder == "ecapa":
+        enrollment_audio = decode_enrollment_audio(profile)
+        if enrollment_audio is None:
+            raise ValueError("Unable to compute ECAPA embedding without enrollment audio.")
+        print(f"Computing ECAPA speaker embedding on {args.device}.")
+        embedding = compute_ecapa_embedding(
+            enrollment_audio,
+            samplerate=profile.enrollment_audio.samplerate if profile.enrollment_audio else args.samplerate,
+            device=args.device,
+        )
+        profile = replace(profile, embedding=embedding)
     output = Path(args.output)
-    save_voice_profile(result.profile, output)
+    save_voice_profile(profile, output)
     print(f"Saved profile: {output}")
     print(
         f"frames={result.frames_recorded} "
-        f"rms={result.profile.features.rms:.5f} "
-        f"peak={result.profile.features.peak:.5f} "
+        f"version={profile.version} "
+        f"rms={profile.features.rms:.5f} "
+        f"peak={profile.features.peak:.5f} "
         f"dropped_blocks={result.dropped_blocks} "
         f"input_overflows={result.input_overflows}"
     )
+    if profile.embedding is not None:
+        print(f"embedding={profile.embedding.model} dims={profile.embedding.dimensions}")
+    return 0
+
+
+def cmd_profile_from_wav(args: argparse.Namespace) -> int:
+    if args.start < 0:
+        raise ValueError("start must be zero or greater.")
+    if args.duration is not None and args.duration <= 0:
+        raise ValueError("duration must be greater than zero.")
+
+    wav = read_wav(args.input)
+    start_frame = int(round(args.start * wav.samplerate))
+    end_frame = wav.audio.shape[0] if args.duration is None else start_frame + int(round(args.duration * wav.samplerate))
+    segment = wav.audio[start_frame:end_frame]
+    if segment.shape[0] == 0:
+        raise ValueError("Selected WAV segment is empty.")
+
+    metadata = {
+        "source_wav": str(args.input),
+        "source_start_seconds": args.start,
+        "source_duration_seconds": segment.shape[0] / float(wav.samplerate),
+    }
+    profile = create_voice_profile(segment, samplerate=wav.samplerate, enrollment_metadata=metadata)
+    if args.embedder == "ecapa":
+        print(f"Computing ECAPA speaker embedding on {args.device}.")
+        embedding = compute_ecapa_embedding(segment, samplerate=wav.samplerate, device=args.device)
+        profile = replace(profile, embedding=embedding)
+
+    output = Path(args.output)
+    save_voice_profile(profile, output)
+    print(f"Saved profile: {output}")
+    print(
+        f"version={profile.version} "
+        f"duration={profile.features.duration_seconds:.2f}s "
+        f"rms={profile.features.rms:.5f} "
+        f"embedding={'yes' if profile.embedding else 'no'}"
+    )
+    return 0
+
+
+def cmd_capture(args: argparse.Namespace) -> int:
+    if args.noise_seconds < 0:
+        raise ValueError("noise-seconds must be zero or greater.")
+    if args.noise_seconds > args.duration:
+        raise ValueError("noise-seconds cannot exceed duration.")
+    input_device = resolve_input_device(args.input_device)
+    print(
+        f"Recording {args.duration:.1f}s capture at {args.samplerate} Hz. "
+        f"Keep the first {args.noise_seconds:.1f}s as noise-only."
+    )
+    print_capture_instructions(args.noise_seconds)
+    result = record_audio(
+        duration_seconds=args.duration,
+        samplerate=args.samplerate,
+        channels=args.channels,
+        blocksize=args.blocksize,
+        input_device=input_device,
+        noise_seconds=args.noise_seconds,
+        progress_callback=make_capture_progress_printer(),
+    )
+    output = Path(args.output)
+    write_wav(output, result.audio, samplerate=args.samplerate)
+    metadata = {
+        "samplerate": args.samplerate,
+        "channels": args.channels,
+        "duration_seconds": args.duration,
+        "noise_seconds": args.noise_seconds,
+        "frames_recorded": result.frames_recorded,
+        "dropped_blocks": result.dropped_blocks,
+        "input_overflows": result.input_overflows,
+        "input_device": input_device,
+    }
+    write_report(output.with_suffix(output.suffix + ".json"), metadata)
+    print(f"Saved capture: {output}")
+    print(
+        f"frames={result.frames_recorded} "
+        f"dropped_blocks={result.dropped_blocks} "
+        f"input_overflows={result.input_overflows}"
+    )
+    return 0
+
+
+def cmd_process_file(args: argparse.Namespace) -> int:
+    wav = read_wav(args.input)
+    profile = load_voice_profile(args.profile) if args.profile else None
+    backend = create_configured_backend(args.backend, args, wav.samplerate, profile)
+    try:
+        result = process_audio_offline(
+            wav.audio,
+            backend,
+            blocksize=args.blocksize,
+            output_channels=wav.audio.shape[1],
+        )
+    finally:
+        backend.close()
+    write_wav(args.output, result.audio, samplerate=wav.samplerate)
+    print(
+        f"Processed {args.input} -> {args.output} "
+        f"backend={args.backend} elapsed={result.elapsed_seconds:.2f}s"
+    )
+    if result.backend_stats:
+        print(json.dumps(result.backend_stats, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    if args.noise_seconds < 0:
+        raise ValueError("noise-seconds must be zero or greater.")
+    wav = read_wav(args.input)
+    profile = load_voice_profile(args.profile) if args.profile else None
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    backends = [backend.strip() for backend in args.backends.split(",") if backend.strip()]
+    if not backends:
+        raise ValueError("At least one backend must be provided.")
+
+    results: list[dict[str, Any]] = []
+    for backend_name in backends:
+        print(f"Benchmarking backend={backend_name}")
+        backend = None
+        try:
+            backend = create_configured_backend(backend_name, args, wav.samplerate, profile)
+            processed = process_audio_offline(
+                wav.audio,
+                backend,
+                blocksize=args.blocksize,
+                output_channels=wav.audio.shape[1],
+            )
+            output_wav = output_dir / f"{safe_name(backend_name)}.wav"
+            write_wav(output_wav, processed.audio, samplerate=wav.samplerate)
+            metrics = compute_benchmark_metrics(
+                backend_name=backend_name,
+                input_audio=wav.audio,
+                output_audio=processed.audio,
+                samplerate=wav.samplerate,
+                process_seconds=processed.elapsed_seconds,
+                noise_seconds=args.noise_seconds,
+                profile=profile,
+            )
+            result = metrics_as_dict(metrics)
+            result["output_wav"] = str(output_wav)
+            result["backend_stats"] = processed.backend_stats
+            results.append(result)
+            print(
+                f"  rtf={metrics.real_time_factor:.2f} "
+                f"noise_attenuation={metrics.noise_attenuation_db:.1f}dB "
+                f"speech_rms_delta={metrics.speech_segment_rms_ratio_db:.1f}dB"
+            )
+        except Exception as exc:
+            results.append({"backend": backend_name, "error": str(exc)})
+            print(f"  error: {exc}", file=sys.stderr)
+        finally:
+            if backend is not None:
+                backend.close()
+
+    report = {
+        "input": str(args.input),
+        "samplerate": wav.samplerate,
+        "channels": wav.audio.shape[1],
+        "noise_seconds": args.noise_seconds,
+        "results": results,
+    }
+    report_path = output_dir / "report.json"
+    write_report(report_path, report)
+    print(f"Saved benchmark report: {report_path}")
     return 0
 
 
@@ -178,16 +480,17 @@ def cmd_run(args: argparse.Namespace) -> int:
     profile = None
     if args.profile:
         profile = load_voice_profile(args.profile)
-    if backend_name in {"target-speaker", "target-speaker-experimental"} and profile is None:
-        raise ValueError("The target-speaker backend requires --profile.")
+    if backend_name in {
+        "target-speaker",
+        "target-speaker-experimental",
+        "gpu-cascade",
+        "gpu-cascade-gate",
+        "gpu-hybrid",
+        "gpu-hybrid-gate",
+    } and profile is None:
+        raise ValueError(f"The {backend_name} backend requires --profile.")
 
-    config = BackendConfig(
-        gain_db=args.gain_db,
-        gate_threshold_db=args.gate_threshold_db,
-        gate_floor_db=args.gate_floor_db,
-        samplerate=args.samplerate,
-        blocksize=args.blocksize,
-    )
+    config = backend_config_from_args(args, args.samplerate)
     backend = create_backend(backend_name, config=config, profile=profile)
     pipeline = RealTimePipeline(
         backend=backend,
@@ -219,12 +522,77 @@ def cmd_run(args: argparse.Namespace) -> int:
                 sleep_for = min(sleep_for, max(deadline - time.monotonic(), 0.0))
             if sleep_for > 0:
                 time.sleep(sleep_for)
-            print(format_stats(pipeline.stats.snapshot()), flush=True)
+            print(format_stats(merged_pipeline_stats(pipeline, backend)), flush=True)
     finally:
         pipeline.stop()
-        print(format_stats(pipeline.stats.snapshot()))
+        print(format_stats(merged_pipeline_stats(pipeline, backend)))
         print("Stopped.")
     return 0
+
+
+def backend_config_from_args(args: argparse.Namespace, samplerate: int) -> BackendConfig:
+    return BackendConfig(
+        gain_db=args.gain_db,
+        gate_threshold_db=args.gate_threshold_db,
+        gate_floor_db=args.gate_floor_db,
+        samplerate=samplerate,
+        blocksize=args.blocksize,
+        chunk_ms=args.chunk_ms,
+        overlap_ms=args.overlap_ms,
+        device=args.device,
+        gpu_require_embedding=not args.gpu_allow_unembedded,
+        gpu_post_enhance=not args.gpu_no_post_enhance,
+    )
+
+
+def create_configured_backend(
+    backend_name: str,
+    args: argparse.Namespace,
+    samplerate: int,
+    profile: Any,
+) -> Any:
+    config = backend_config_from_args(args, samplerate)
+    return create_backend(backend_name, config=config, profile=profile)
+
+
+def merged_pipeline_stats(pipeline: RealTimePipeline, backend: Any) -> dict[str, float | int]:
+    stats = dict(pipeline.stats.snapshot())
+    backend_snapshot = getattr(backend, "stats_snapshot", None)
+    if callable(backend_snapshot):
+        stats.update(backend_snapshot())
+    return stats
+
+
+def safe_name(value: str) -> str:
+    return "".join(character if character.isalnum() or character in {"-", "_"} else "_" for character in value)
+
+
+def print_capture_instructions(noise_seconds: float) -> None:
+    if noise_seconds > 0:
+        print(f"NOISE ONLY for {noise_seconds:.1f}s. Do not talk yet.")
+    else:
+        print("START TALKING NOW.")
+
+
+def make_capture_progress_printer() -> Any:
+    voice_started = False
+
+    def print_capture_progress(elapsed_seconds: float, phase: str) -> None:
+        nonlocal voice_started
+        if phase == "noise":
+            print(f"[{elapsed_seconds:5.1f}s] noise only", flush=True)
+        elif phase == "voice":
+            if not voice_started:
+                print(f"[{elapsed_seconds:5.1f}s] START TALKING NOW", flush=True)
+                voice_started = True
+            else:
+                print(f"[{elapsed_seconds:5.1f}s] speaking", flush=True)
+        elif phase == "recording":
+            print(f"[{elapsed_seconds:5.1f}s] recording", flush=True)
+        elif phase == "done":
+            print(f"[{elapsed_seconds:5.1f}s] capture complete", flush=True)
+
+    return print_capture_progress
 
 
 if __name__ == "__main__":

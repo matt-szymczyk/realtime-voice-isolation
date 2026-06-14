@@ -1,6 +1,15 @@
 import numpy as np
 
-from rvi.backends import BackendConfig, GainGateBackend, PassthroughBackend, create_backend
+from rvi.backends import (
+    BackendConfig,
+    GainGateBackend,
+    GpuCascadeBackend,
+    GpuCascadeGateBackend,
+    PassthroughBackend,
+    available_backend_names,
+    create_backend,
+)
+from rvi.profile import create_voice_profile
 
 
 def test_passthrough_returns_audio_block() -> None:
@@ -30,3 +39,83 @@ def test_create_backend_rejects_unknown_backend() -> None:
         assert "Available backends" in str(exc)
     else:
         raise AssertionError("create_backend should reject unknown backends")
+
+
+def test_gpu_cascade_gate_is_listed() -> None:
+    assert "gpu-cascade-gate" in available_backend_names()
+
+
+def test_gpu_cascade_offline_uses_chunk_runner() -> None:
+    class FakeRunner:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.closed = False
+
+        def process_chunk(self, chunk: np.ndarray, *, samplerate: int) -> np.ndarray:
+            self.calls += 1
+            assert samplerate == 1000
+            return chunk * 0.5
+
+        def close(self) -> None:
+            self.closed = True
+
+    audio = np.ones((100, 1), dtype=np.float32) * 0.2
+    profile = create_voice_profile(audio, samplerate=1000)
+    runner = FakeRunner()
+    backend = GpuCascadeBackend(
+        profile,
+        BackendConfig(samplerate=1000, blocksize=10, chunk_ms=20, overlap_ms=10),
+        runner=runner,
+    )
+
+    try:
+        processed = backend.process_offline(audio)
+        stats = backend.stats_snapshot()
+    finally:
+        backend.close()
+
+    assert runner.calls > 0
+    assert runner.closed
+    assert processed.shape == audio.shape
+    np.testing.assert_allclose(processed, audio * 0.5)
+    assert stats["backend_chunks_processed"] > 0
+
+
+def test_gpu_cascade_gate_applies_post_gate_offline() -> None:
+    class FakeRunner:
+        def process_chunk(self, chunk: np.ndarray, *, samplerate: int) -> np.ndarray:
+            del samplerate
+            return chunk
+
+        def close(self) -> None:
+            return None
+
+    quiet = np.ones((50, 1), dtype=np.float32) * 0.001
+    voice = np.ones((50, 1), dtype=np.float32) * 0.25
+    audio = np.concatenate([quiet, voice], axis=0)
+    profile = create_voice_profile(voice, samplerate=1000)
+    backend = GpuCascadeGateBackend(
+        profile,
+        BackendConfig(
+            samplerate=1000,
+            blocksize=10,
+            chunk_ms=20,
+            overlap_ms=0,
+            gate_threshold_db=-30,
+            gate_floor_db=-80,
+            gate_attack_ms=0,
+            gate_release_ms=0,
+        ),
+        runner=FakeRunner(),
+    )
+
+    try:
+        processed = backend.process_offline(audio)
+        stats = backend.stats_snapshot()
+    finally:
+        backend.close()
+
+    assert processed.shape == audio.shape
+    assert float(np.max(np.abs(processed[:50]))) < 0.001
+    assert float(np.max(np.abs(processed[50:]))) > 0.1
+    assert stats["backend_hybrid_gate"] == 1

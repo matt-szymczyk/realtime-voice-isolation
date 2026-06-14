@@ -301,17 +301,28 @@ def parse_latency(value: str | None) -> str | float | None:
 
 
 def format_stats(stats: dict[str, float | int]) -> str:
-    return (
-        f"elapsed={stats['elapsed_seconds']:.1f}s "
-        f"latency_avg={stats['average_end_to_end_ms']:.1f}ms "
-        f"latency_max={stats['max_end_to_end_ms']:.1f}ms "
-        f"process_avg={stats['average_process_ms']:.2f}ms "
-        f"underruns={stats['underruns']} "
-        f"overruns={stats['overruns']} "
-        f"drops=in:{stats['input_queue_drops']} out:{stats['output_queue_drops']} "
-        f"dropped_frames={stats['dropped_frames']} "
-        f"frames=in:{stats['frames_in']} out:{stats['frames_out']}"
-    )
+    parts = [
+        f"elapsed={stats['elapsed_seconds']:.1f}s",
+        f"latency_avg={stats['average_end_to_end_ms']:.1f}ms",
+        f"latency_max={stats['max_end_to_end_ms']:.1f}ms",
+        f"process_avg={stats['average_process_ms']:.2f}ms",
+        f"underruns={stats['underruns']}",
+        f"overruns={stats['overruns']}",
+        f"drops=in:{stats['input_queue_drops']} out:{stats['output_queue_drops']}",
+        f"dropped_frames={stats['dropped_frames']}",
+        f"frames=in:{stats['frames_in']} out:{stats['frames_out']}",
+    ]
+    if "backend_chunks_processed" in stats:
+        parts.extend(
+            [
+                f"gpu_chunks={stats['backend_chunks_processed']}",
+                f"gpu_q={stats.get('backend_model_queue_depth', 0)}",
+                f"gpu_avg={stats.get('backend_avg_model_ms', 0.0):.1f}ms",
+                f"gpu_max={stats.get('backend_model_latency_max_ms', 0.0):.1f}ms",
+                f"gpu_errors={stats.get('backend_errors', 0)}",
+            ]
+        )
+    return " ".join(parts)
 
 
 def import_sounddevice() -> Any:

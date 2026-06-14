@@ -21,6 +21,13 @@ dependencies = [
 dev = [
   "pytest>=8.0"
 ]
+gpu = [
+  "numpy>=1.26,<2",
+  "torch>=2.3",
+  "torchaudio>=2.3",
+  "speechbrain>=1.0",
+  "clearvoice"
+]
 
 [project.scripts]
 rvi = "rvi.cli:main"

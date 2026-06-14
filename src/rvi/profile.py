@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import queue
 import time
+from base64 import b64decode, b64encode
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,7 +12,9 @@ from typing import Any
 import numpy as np
 
 
-PROFILE_VERSION = 1
+PROFILE_FORMAT = "rvi.voice-profile"
+PROFILE_VERSION = 2
+ENROLLMENT_AUDIO_SAMPLERATE = 16_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +27,24 @@ class VoiceFeatures:
 
 
 @dataclass(frozen=True, slots=True)
+class VoiceEnrollmentAudio:
+    samplerate: int
+    channels: int
+    sample_count: int
+    encoding: str
+    data: str
+
+
+@dataclass(frozen=True, slots=True)
+class SpeakerEmbedding:
+    model: str
+    device: str
+    samplerate: int
+    dimensions: int
+    vector: list[float]
+
+
+@dataclass(frozen=True, slots=True)
 class VoiceProfile:
     version: int
     created_at: str
@@ -31,6 +52,8 @@ class VoiceProfile:
     channels: int
     features: VoiceFeatures
     enrollment: dict[str, Any]
+    enrollment_audio: VoiceEnrollmentAudio | None = None
+    embedding: SpeakerEmbedding | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +69,8 @@ def create_voice_profile(
     *,
     samplerate: int,
     enrollment_metadata: dict[str, Any] | None = None,
+    store_enrollment_audio: bool = True,
+    embedding: SpeakerEmbedding | None = None,
 ) -> VoiceProfile:
     audio = ensure_2d_float32(audio)
     mono = audio.mean(axis=1)
@@ -64,12 +89,16 @@ def create_voice_profile(
         channels=audio.shape[1],
         features=features,
         enrollment=enrollment_metadata or {},
+        enrollment_audio=(
+            encode_enrollment_audio(mono, samplerate=samplerate) if store_enrollment_audio else None
+        ),
+        embedding=embedding,
     )
 
 
 def save_voice_profile(profile: VoiceProfile, path: str | Path) -> None:
     payload = asdict(profile)
-    payload["format"] = "rvi.voice-profile"
+    payload["format"] = PROFILE_FORMAT
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
@@ -77,22 +106,60 @@ def save_voice_profile(profile: VoiceProfile, path: str | Path) -> None:
 
 def load_voice_profile(path: str | Path) -> VoiceProfile:
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    if payload.get("format") != "rvi.voice-profile":
+    if payload.get("format") != PROFILE_FORMAT:
         raise ValueError(f"{path} is not an RVI voice profile.")
-    if payload.get("version") != PROFILE_VERSION:
+    version = int(payload.get("version", 1))
+    if version not in {1, PROFILE_VERSION}:
         raise ValueError(
             f"Unsupported voice profile version {payload.get('version')!r}; "
-            f"expected {PROFILE_VERSION}."
+            f"expected 1 or {PROFILE_VERSION}."
         )
     features = VoiceFeatures(**payload["features"])
+    enrollment_audio_payload = payload.get("enrollment_audio")
+    embedding_payload = payload.get("embedding")
     return VoiceProfile(
-        version=int(payload["version"]),
+        version=version,
         created_at=str(payload["created_at"]),
         samplerate=int(payload["samplerate"]),
         channels=int(payload["channels"]),
         features=features,
         enrollment=dict(payload.get("enrollment") or {}),
+        enrollment_audio=(
+            VoiceEnrollmentAudio(**enrollment_audio_payload) if enrollment_audio_payload else None
+        ),
+        embedding=SpeakerEmbedding(**embedding_payload) if embedding_payload else None,
     )
+
+
+def encode_enrollment_audio(audio: np.ndarray, *, samplerate: int) -> VoiceEnrollmentAudio:
+    mono = ensure_2d_float32(audio).mean(axis=1)
+    mono_16k = resample_mono(mono, source_samplerate=samplerate, target_samplerate=ENROLLMENT_AUDIO_SAMPLERATE)
+    mono_16k = np.clip(mono_16k, -1.0, 1.0).astype(np.float32, copy=False)
+    pcm16 = np.round(mono_16k * 32767.0).astype("<i2", copy=False)
+    return VoiceEnrollmentAudio(
+        samplerate=ENROLLMENT_AUDIO_SAMPLERATE,
+        channels=1,
+        sample_count=int(mono_16k.shape[0]),
+        encoding="pcm16le/base64",
+        data=b64encode(pcm16.tobytes()).decode("ascii"),
+    )
+
+
+def decode_enrollment_audio(profile: VoiceProfile) -> np.ndarray | None:
+    enrollment_audio = profile.enrollment_audio
+    if enrollment_audio is None:
+        return None
+    if enrollment_audio.encoding != "pcm16le/base64":
+        raise ValueError(f"Unsupported enrollment audio encoding {enrollment_audio.encoding!r}.")
+    raw = b64decode(enrollment_audio.data.encode("ascii"))
+    audio = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    if enrollment_audio.channels > 1:
+        audio = audio.reshape(-1, enrollment_audio.channels).mean(axis=1)
+    return audio[: enrollment_audio.sample_count].reshape(-1, 1)
+
+
+def profile_has_enrollment_audio(profile: VoiceProfile | None) -> bool:
+    return profile is not None and profile.enrollment_audio is not None
 
 
 def record_enrollment(
@@ -181,6 +248,24 @@ def ensure_2d_float32(audio: np.ndarray) -> np.ndarray:
     if audio.ndim != 2:
         raise ValueError(f"Expected mono or channel-major audio array, got shape {audio.shape}.")
     return audio
+
+
+def resample_mono(
+    audio: np.ndarray,
+    *,
+    source_samplerate: int,
+    target_samplerate: int,
+) -> np.ndarray:
+    audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if source_samplerate <= 0 or target_samplerate <= 0:
+        raise ValueError("sample rates must be greater than zero.")
+    if source_samplerate == target_samplerate or len(audio) == 0:
+        return audio.astype(np.float32, copy=True)
+
+    target_length = max(1, int(round(len(audio) * target_samplerate / source_samplerate)))
+    source_positions = np.arange(len(audio), dtype=np.float64)
+    target_positions = np.linspace(0.0, max(len(audio) - 1, 0), num=target_length, dtype=np.float64)
+    return np.interp(target_positions, source_positions, audio).astype(np.float32)
 
 
 def rms(audio: np.ndarray) -> float:
