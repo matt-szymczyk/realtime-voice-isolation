@@ -4,13 +4,23 @@ import argparse
 import json
 import sys
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 from typing import Sequence
 
+from rvi.activity import (
+    EcapaTargetActivityScorer,
+    activity_frames_as_dicts,
+    frames_with_threshold,
+    label_summary,
+    save_target_gate_config,
+    score_target_activity,
+    suggest_threshold,
+    write_activity_csv,
+)
 from rvi.audio import RealTimePipeline, format_stats, parse_latency
-from rvi.backends import BackendConfig, available_backend_names, create_backend
+from rvi.backends import BackendConfig, available_backend_names, create_backend, target_gate_config_from_backend_config
 from rvi.benchmark import compute_benchmark_metrics, metrics_as_dict, process_audio_offline, write_report
 from rvi.devices import (
     check_audio_settings,
@@ -24,6 +34,17 @@ from rvi.devices import (
 from rvi.embedding import compute_ecapa_embedding, gpu_diagnostics
 from rvi.profile import create_voice_profile, decode_enrollment_audio, load_voice_profile, record_enrollment, save_voice_profile
 from rvi.recording import record_audio
+from rvi.segments import (
+    TARGET_SILENT,
+    TARGET_SPEECH,
+    build_target_gate_script,
+    default_segments_path,
+    load_segments,
+    segment_at,
+    segment_label_at,
+    script_duration_seconds,
+    write_segments,
+)
 from rvi.wav import read_wav, write_wav
 
 
@@ -96,6 +117,22 @@ def build_parser() -> argparse.ArgumentParser:
     capture.add_argument("--blocksize", type=int, default=480, help="audio block size in frames")
     capture.set_defaults(func=cmd_capture)
 
+    capture_script = subparsers.add_parser(
+        "capture-script",
+        help="record a labeled target-gate benchmark capture",
+    )
+    capture_script.add_argument("--input", dest="input_device", help="input device index or name substring")
+    capture_script.add_argument("--output", required=True, help="WAV path to write")
+    capture_script.add_argument("--segments-output", help="segment JSON path, defaults beside the WAV")
+    capture_script.add_argument("--noise-seconds", type=float, default=5.0, help="initial noise-only seconds")
+    capture_script.add_argument("--speech-seconds", type=float, default=5.0, help="seconds per target speech segment")
+    capture_script.add_argument("--silent-seconds", type=float, default=5.0, help="seconds per target-silent segment")
+    capture_script.add_argument("--repeats", type=int, default=2, help="speech/silent pair count")
+    capture_script.add_argument("--samplerate", type=int, default=48_000, help="sample rate")
+    capture_script.add_argument("--channels", type=int, default=1, help="input channels")
+    capture_script.add_argument("--blocksize", type=int, default=480, help="audio block size in frames")
+    capture_script.set_defaults(func=cmd_capture_script)
+
     process_file = subparsers.add_parser("process-file", help="process a WAV file through a backend")
     process_file.add_argument("--input", required=True, help="input WAV path")
     process_file.add_argument("--output", required=True, help="output WAV path")
@@ -105,6 +142,8 @@ def build_parser() -> argparse.ArgumentParser:
     process_file.add_argument("--gain-db", type=float, default=0.0, help="gain-gate gain in dB")
     process_file.add_argument("--gate-threshold-db", type=float, default=-50.0, help="gain-gate threshold in dBFS")
     process_file.add_argument("--gate-floor-db", type=float, default=-80.0, help="gain-gate closed level in dB")
+    process_file.add_argument("--gate-attack-ms", type=float, default=8.0, help="gain-gate attack time")
+    process_file.add_argument("--gate-release-ms", type=float, default=80.0, help="gain-gate release time")
     process_file.add_argument("--chunk-ms", type=float, default=3000.0, help="gpu-cascade chunk size")
     process_file.add_argument("--overlap-ms", type=float, default=500.0, help="gpu-cascade chunk overlap")
     process_file.add_argument("--device", default="cuda:0", help="model device for gpu-cascade")
@@ -118,6 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="allow gpu-cascade without ECAPA target selection",
     )
+    add_target_gate_args(process_file)
     process_file.set_defaults(func=cmd_process_file)
 
     bench = subparsers.add_parser("bench", help="benchmark one WAV capture across backends")
@@ -130,10 +170,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     bench.add_argument("--output-dir", required=True, help="directory for processed WAVs and report JSON")
     bench.add_argument("--noise-seconds", type=float, default=5.0, help="initial noise-only seconds")
+    bench.add_argument("--segments", help="optional capture-script segment JSON for labeled metrics")
     bench.add_argument("--blocksize", type=int, default=480, help="offline processing block size")
     bench.add_argument("--gain-db", type=float, default=0.0, help="gain-gate gain in dB")
     bench.add_argument("--gate-threshold-db", type=float, default=-50.0, help="gain-gate threshold in dBFS")
     bench.add_argument("--gate-floor-db", type=float, default=-80.0, help="gain-gate closed level in dB")
+    bench.add_argument("--gate-attack-ms", type=float, default=8.0, help="gain-gate attack time")
+    bench.add_argument("--gate-release-ms", type=float, default=80.0, help="gain-gate release time")
     bench.add_argument("--chunk-ms", type=float, default=3000.0, help="gpu-cascade chunk size")
     bench.add_argument("--overlap-ms", type=float, default=500.0, help="gpu-cascade chunk overlap")
     bench.add_argument("--device", default="cuda:0", help="model device for gpu-cascade")
@@ -147,7 +190,39 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="allow gpu-cascade without ECAPA target selection",
     )
+    add_target_gate_args(bench)
     bench.set_defaults(func=cmd_bench)
+
+    analyze_activity = subparsers.add_parser(
+        "analyze-activity",
+        help="score target-speaker activity over a labeled capture",
+    )
+    analyze_activity.add_argument("--input", required=True, help="input WAV path")
+    analyze_activity.add_argument("--segments", required=True, help="capture-script segment JSON")
+    analyze_activity.add_argument("--profile", required=True, help="profile path with ECAPA embedding")
+    analyze_activity.add_argument("--backend", default="gpu-cascade", help="backend to analyze after processing")
+    analyze_activity.add_argument("--output-dir", required=True, help="directory for activity outputs")
+    analyze_activity.add_argument("--blocksize", type=int, default=480, help="offline processing block size")
+    analyze_activity.add_argument("--gain-db", type=float, default=0.0, help="gain-gate gain in dB")
+    analyze_activity.add_argument("--gate-threshold-db", type=float, default=-50.0, help="gain-gate threshold in dBFS")
+    analyze_activity.add_argument("--gate-floor-db", type=float, default=-80.0, help="gain-gate closed level in dB")
+    analyze_activity.add_argument("--gate-attack-ms", type=float, default=8.0, help="gain-gate attack time")
+    analyze_activity.add_argument("--gate-release-ms", type=float, default=80.0, help="gain-gate release time")
+    analyze_activity.add_argument("--chunk-ms", type=float, default=3000.0, help="gpu-cascade chunk size")
+    analyze_activity.add_argument("--overlap-ms", type=float, default=500.0, help="gpu-cascade chunk overlap")
+    analyze_activity.add_argument("--device", default="cuda:0", help="model device")
+    analyze_activity.add_argument(
+        "--gpu-no-post-enhance",
+        action="store_true",
+        help="disable post-separation ClearVoice enhancement",
+    )
+    analyze_activity.add_argument(
+        "--gpu-allow-unembedded",
+        action="store_true",
+        help="allow gpu-cascade without ECAPA target selection",
+    )
+    add_target_gate_args(analyze_activity)
+    analyze_activity.set_defaults(func=cmd_analyze_activity)
 
     run = subparsers.add_parser("run", help="run real-time microphone processing")
     run.add_argument("--input", dest="input_device", help="input device index or name substring")
@@ -165,6 +240,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--gain-db", type=float, default=0.0, help="gain-gate gain in dB")
     run.add_argument("--gate-threshold-db", type=float, default=-50.0, help="gain-gate threshold in dBFS")
     run.add_argument("--gate-floor-db", type=float, default=-80.0, help="gain-gate closed level in dB")
+    run.add_argument("--gate-attack-ms", type=float, default=8.0, help="gain-gate attack time")
+    run.add_argument("--gate-release-ms", type=float, default=80.0, help="gain-gate release time")
     run.add_argument("--chunk-ms", type=float, default=3000.0, help="gpu-cascade chunk size")
     run.add_argument("--overlap-ms", type=float, default=500.0, help="gpu-cascade chunk overlap")
     run.add_argument("--device", default="cuda:0", help="model device for gpu-cascade")
@@ -178,6 +255,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="allow gpu-cascade without ECAPA target selection",
     )
+    add_target_gate_args(run)
     run.set_defaults(func=cmd_run)
 
     parser.set_defaults(func=cmd_root)
@@ -190,6 +268,22 @@ def add_device_settings_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--samplerate", type=int, default=44_100, help="sample rate")
     parser.add_argument("--input-channels", type=int, default=1, help="number of input channels")
     parser.add_argument("--output-channels", type=int, default=2, help="number of output channels")
+
+
+def add_target_gate_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--target-gate-config", help="target gate JSON from analyze-activity")
+    parser.add_argument(
+        "--target-threshold",
+        default="auto",
+        help="target activity threshold, or auto to use config/default",
+    )
+    parser.add_argument("--target-window-ms", type=float, help="target activity score window")
+    parser.add_argument("--target-hop-ms", type=float, help="target activity score hop")
+    parser.add_argument("--target-attack-ms", type=float, help="target gate attack time")
+    parser.add_argument("--target-release-ms", type=float, help="target gate release time")
+    parser.add_argument("--target-hangover-ms", type=float, help="target gate hangover after active speech")
+    parser.add_argument("--target-floor-db", type=float, help="target gate closed level")
+    parser.add_argument("--target-energy-floor-db", type=float, help="RMS floor for activity scoring")
 
 
 def cmd_root(args: argparse.Namespace) -> int:
@@ -384,6 +478,56 @@ def cmd_capture(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_capture_script(args: argparse.Namespace) -> int:
+    segments = build_target_gate_script(
+        noise_seconds=args.noise_seconds,
+        speech_seconds=args.speech_seconds,
+        silent_seconds=args.silent_seconds,
+        repeats=args.repeats,
+    )
+    duration = script_duration_seconds(segments)
+    input_device = resolve_input_device(args.input_device)
+    output = Path(args.output)
+    segments_output = Path(args.segments_output) if args.segments_output else default_segments_path(output)
+
+    print(f"Recording labeled target-gate capture at {args.samplerate} Hz for {duration:.1f}s.")
+    print("Keep TV/music/room speakers at the same volume for every segment.")
+    for segment in segments:
+        print(f"  {segment.start_seconds:5.1f}-{segment.end_seconds:5.1f}s  {segment.label}: {segment.cue}")
+
+    result = record_audio(
+        duration_seconds=duration,
+        samplerate=args.samplerate,
+        channels=args.channels,
+        blocksize=args.blocksize,
+        input_device=input_device,
+        phase_resolver=lambda elapsed: segment_label_at(segments, elapsed),
+        progress_callback=make_script_progress_printer(segments),
+    )
+    write_wav(output, result.audio, samplerate=args.samplerate)
+    write_segments(
+        segments_output,
+        segments,
+        metadata={
+            "wav": str(output),
+            "samplerate": args.samplerate,
+            "channels": args.channels,
+            "frames_recorded": result.frames_recorded,
+            "dropped_blocks": result.dropped_blocks,
+            "input_overflows": result.input_overflows,
+            "input_device": input_device,
+        },
+    )
+    print(f"Saved capture: {output}")
+    print(f"Saved segments: {segments_output}")
+    print(
+        f"frames={result.frames_recorded} "
+        f"dropped_blocks={result.dropped_blocks} "
+        f"input_overflows={result.input_overflows}"
+    )
+    return 0
+
+
 def cmd_process_file(args: argparse.Namespace) -> int:
     wav = read_wav(args.input)
     profile = load_voice_profile(args.profile) if args.profile else None
@@ -412,6 +556,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
         raise ValueError("noise-seconds must be zero or greater.")
     wav = read_wav(args.input)
     profile = load_voice_profile(args.profile) if args.profile else None
+    segments = load_segments(args.segments) if args.segments else None
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     backends = [backend.strip() for backend in args.backends.split(",") if backend.strip()]
@@ -440,6 +585,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 process_seconds=processed.elapsed_seconds,
                 noise_seconds=args.noise_seconds,
                 profile=profile,
+                segments=segments,
             )
             result = metrics_as_dict(metrics)
             result["output_wav"] = str(output_wav)
@@ -450,6 +596,13 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 f"noise_attenuation={metrics.noise_attenuation_db:.1f}dB "
                 f"speech_rms_delta={metrics.speech_segment_rms_ratio_db:.1f}dB"
             )
+            if metrics.segment_metrics is not None:
+                print(
+                    "  labeled: "
+                    f"target_silent_attenuation={metrics.segment_metrics['target_silent_attenuation_db']:.1f}dB "
+                    f"target_speech_delta={metrics.segment_metrics['target_speech_rms_delta_db']:.1f}dB "
+                    f"onset_delta={metrics.segment_metrics['phrase_onset_rms_delta_db']:.1f}dB"
+                )
         except Exception as exc:
             results.append({"backend": backend_name, "error": str(exc)})
             print(f"  error: {exc}", file=sys.stderr)
@@ -462,11 +615,100 @@ def cmd_bench(args: argparse.Namespace) -> int:
         "samplerate": wav.samplerate,
         "channels": wav.audio.shape[1],
         "noise_seconds": args.noise_seconds,
+        "segments": str(args.segments) if args.segments else None,
         "results": results,
     }
     report_path = output_dir / "report.json"
     write_report(report_path, report)
     print(f"Saved benchmark report: {report_path}")
+    return 0
+
+
+def cmd_analyze_activity(args: argparse.Namespace) -> int:
+    wav = read_wav(args.input)
+    segments = load_segments(args.segments)
+    profile = load_voice_profile(args.profile)
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    backend = create_configured_backend(args.backend, args, wav.samplerate, profile)
+    try:
+        processed = process_audio_offline(
+            wav.audio,
+            backend,
+            blocksize=args.blocksize,
+            output_channels=wav.audio.shape[1],
+        )
+    finally:
+        backend.close()
+
+    processed_wav = output_dir / "processed.wav"
+    write_wav(processed_wav, processed.audio, samplerate=wav.samplerate)
+
+    backend_config = backend_config_from_args(args, wav.samplerate)
+    target_config = target_gate_config_from_backend_config(backend_config)
+    scorer = EcapaTargetActivityScorer(profile, config=target_config, device=args.device)
+    try:
+        frames = score_target_activity(
+            processed.audio,
+            samplerate=wav.samplerate,
+            config=target_config,
+            scorer=scorer,
+            segments=segments,
+        )
+    finally:
+        scorer.close()
+
+    suggestion = suggest_threshold(frames, default=target_config.threshold)
+    threshold = backend_config.target_threshold if backend_config.target_threshold is not None else suggestion.threshold
+    target_config = replace(target_config, threshold=threshold)
+    frames = frames_with_threshold(frames, threshold)
+    summary = label_summary(frames)
+
+    activity_csv = output_dir / "activity.csv"
+    activity_json = output_dir / "activity.json"
+    config_json = output_dir / "target_gate.json"
+    write_activity_csv(activity_csv, frames)
+    write_report(
+        activity_json,
+        {
+            "input": str(args.input),
+            "processed_wav": str(processed_wav),
+            "segments": str(args.segments),
+            "backend": args.backend,
+            "backend_stats": processed.backend_stats,
+            "suggestion": asdict(suggestion),
+            "threshold": threshold,
+            "config": asdict(target_config),
+            "labels": summary,
+            "frames": activity_frames_as_dicts(frames),
+        },
+    )
+    save_target_gate_config(
+        config_json,
+        target_config,
+        summary={
+            "input": str(args.input),
+            "segments": str(args.segments),
+            "backend": args.backend,
+            "suggestion": asdict(suggestion),
+            "labels": summary,
+        },
+    )
+
+    print(f"Processed WAV: {processed_wav}")
+    print(f"Suggested target threshold: {suggestion.threshold:.3f}")
+    print(f"Using target threshold: {threshold:.3f}")
+    for label in (TARGET_SPEECH, TARGET_SILENT):
+        if label in summary:
+            print(
+                f"{label}: windows={summary[label]['windows']} "
+                f"score_mean={summary[label]['score_mean']:.3f} "
+                f"active_ratio={summary[label]['active_ratio']:.2f}"
+            )
+    print(f"Saved activity CSV: {activity_csv}")
+    print(f"Saved activity JSON: {activity_json}")
+    print(f"Saved target gate config: {config_json}")
     return 0
 
 
@@ -487,6 +729,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         "gpu-cascade-gate",
         "gpu-hybrid",
         "gpu-hybrid-gate",
+        "gpu-cascade-target-gate",
+        "gpu-target-gate",
+        "target-gate",
     } and profile is None:
         raise ValueError(f"The {backend_name} backend requires --profile.")
 
@@ -532,16 +777,27 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def backend_config_from_args(args: argparse.Namespace, samplerate: int) -> BackendConfig:
     return BackendConfig(
-        gain_db=args.gain_db,
-        gate_threshold_db=args.gate_threshold_db,
-        gate_floor_db=args.gate_floor_db,
+        gain_db=getattr(args, "gain_db", 0.0),
+        gate_threshold_db=getattr(args, "gate_threshold_db", -50.0),
+        gate_floor_db=getattr(args, "gate_floor_db", -80.0),
+        gate_attack_ms=getattr(args, "gate_attack_ms", 8.0),
+        gate_release_ms=getattr(args, "gate_release_ms", 80.0),
         samplerate=samplerate,
-        blocksize=args.blocksize,
-        chunk_ms=args.chunk_ms,
-        overlap_ms=args.overlap_ms,
-        device=args.device,
-        gpu_require_embedding=not args.gpu_allow_unembedded,
-        gpu_post_enhance=not args.gpu_no_post_enhance,
+        blocksize=getattr(args, "blocksize", 480),
+        chunk_ms=getattr(args, "chunk_ms", 3000.0),
+        overlap_ms=getattr(args, "overlap_ms", 500.0),
+        device=getattr(args, "device", "cuda:0"),
+        gpu_require_embedding=not getattr(args, "gpu_allow_unembedded", False),
+        gpu_post_enhance=not getattr(args, "gpu_no_post_enhance", False),
+        target_gate_config=getattr(args, "target_gate_config", None),
+        target_threshold=parse_target_threshold(getattr(args, "target_threshold", "auto")),
+        target_window_ms=getattr(args, "target_window_ms", None),
+        target_hop_ms=getattr(args, "target_hop_ms", None),
+        target_attack_ms=getattr(args, "target_attack_ms", None),
+        target_release_ms=getattr(args, "target_release_ms", None),
+        target_hangover_ms=getattr(args, "target_hangover_ms", None),
+        target_floor_db=getattr(args, "target_floor_db", None),
+        target_energy_floor_db=getattr(args, "target_energy_floor_db", None),
     )
 
 
@@ -553,6 +809,17 @@ def create_configured_backend(
 ) -> Any:
     config = backend_config_from_args(args, samplerate)
     return create_backend(backend_name, config=config, profile=profile)
+
+
+def parse_target_threshold(value: str | float | None) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, str) and value.strip().lower() == "auto":
+        return None
+    threshold = float(value)
+    if not 0.0 <= threshold <= 1.0:
+        raise ValueError("target-threshold must be between 0 and 1, or auto.")
+    return threshold
 
 
 def merged_pipeline_stats(pipeline: RealTimePipeline, backend: Any) -> dict[str, float | int]:
@@ -593,6 +860,29 @@ def make_capture_progress_printer() -> Any:
             print(f"[{elapsed_seconds:5.1f}s] capture complete", flush=True)
 
     return print_capture_progress
+
+
+def make_script_progress_printer(segments: Any) -> Any:
+    last_phase: str | None = None
+
+    def print_script_progress(elapsed_seconds: float, phase: str) -> None:
+        nonlocal last_phase
+        if phase == "done":
+            print(f"[{elapsed_seconds:5.1f}s] capture complete", flush=True)
+            return
+        segment = segment_at(segments, elapsed_seconds)
+        if segment is not None and phase != last_phase:
+            print(f"[{elapsed_seconds:5.1f}s] {segment.cue}", flush=True)
+            last_phase = phase
+            return
+        if phase == TARGET_SPEECH:
+            print(f"[{elapsed_seconds:5.1f}s] keep speaking", flush=True)
+        elif phase == TARGET_SILENT:
+            print(f"[{elapsed_seconds:5.1f}s] stay silent", flush=True)
+        else:
+            print(f"[{elapsed_seconds:5.1f}s] {phase}", flush=True)
+
+    return print_script_progress
 
 
 if __name__ == "__main__":

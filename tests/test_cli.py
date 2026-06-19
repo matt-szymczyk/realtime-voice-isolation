@@ -6,7 +6,9 @@ import numpy as np
 
 import rvi.cli as cli
 from rvi.backends import PassthroughBackend
-from rvi.profile import SpeakerEmbedding, load_voice_profile
+from rvi.activity import WindowActivityScore
+from rvi.profile import SpeakerEmbedding, create_voice_profile, load_voice_profile, save_voice_profile
+from rvi.segments import TARGET_SILENT, TARGET_SPEECH, build_target_gate_script, load_segments, write_segments
 from rvi.wav import read_wav, write_wav
 
 
@@ -142,6 +144,57 @@ def test_capture_command_writes_wav_metadata_and_cues(monkeypatch, tmp_path, cap
     assert "capture complete" in output
 
 
+def test_capture_script_writes_wav_segments_and_cues(monkeypatch, tmp_path, capsys) -> None:
+    capture_path = tmp_path / "target_gate_room.wav"
+
+    class FakeInputStream:
+        def __init__(self, **kwargs) -> None:
+            self.kwargs = kwargs
+
+        def __enter__(self):
+            callback = self.kwargs["callback"]
+            frames = self.kwargs["blocksize"]
+            channels = self.kwargs["channels"]
+            audio = np.full((frames, channels), 0.2, dtype=np.float32)
+            for _ in range(3):
+                callback(audio, frames, None, None)
+            return self
+
+        def __exit__(self, _exc_type, _exc, _traceback) -> None:
+            return None
+
+    monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(InputStream=FakeInputStream))
+
+    exit_code = cli.main(
+        [
+            "capture-script",
+            "--noise-seconds",
+            "0.01",
+            "--speech-seconds",
+            "0.01",
+            "--silent-seconds",
+            "0.01",
+            "--repeats",
+            "1",
+            "--samplerate",
+            "1000",
+            "--blocksize",
+            "10",
+            "--output",
+            str(capture_path),
+        ]
+    )
+
+    assert exit_code == 0
+    wav = read_wav(capture_path)
+    assert wav.audio.shape == (30, 1)
+    segments = load_segments(capture_path.with_suffix(".json"))
+    assert [segment.label for segment in segments] == ["noise", TARGET_SPEECH, TARGET_SILENT]
+    output = capsys.readouterr().out
+    assert "SPEAK PHRASE 1" in output
+    assert "SILENT WITH TV/ROOM NOISE 1" in output
+
+
 def test_process_file_command_writes_output(tmp_path) -> None:
     input_path = tmp_path / "input.wav"
     output_path = tmp_path / "output.wav"
@@ -251,6 +304,86 @@ def test_bench_writes_report_and_keeps_backend_errors(monkeypatch, tmp_path) -> 
     assert report["results"][1] == {"backend": "gpu-cascade", "error": "missing gpu stack"}
 
 
+def test_analyze_activity_writes_outputs(monkeypatch, tmp_path) -> None:
+    input_path = tmp_path / "target_gate_room.wav"
+    segments_path = tmp_path / "target_gate_room.json"
+    profile_path = tmp_path / "profile.rvi"
+    output_dir = tmp_path / "activity"
+    audio = np.concatenate(
+        [
+            np.ones((30, 1), dtype=np.float32) * 0.01,
+            np.ones((30, 1), dtype=np.float32) * 0.3,
+            np.ones((30, 1), dtype=np.float32) * 0.01,
+        ],
+        axis=0,
+    )
+    write_wav(input_path, audio, samplerate=1000)
+    segments = build_target_gate_script(
+        noise_seconds=0.03,
+        speech_seconds=0.03,
+        silent_seconds=0.03,
+        repeats=1,
+    )
+    write_segments(segments_path, segments)
+    profile = create_voice_profile(
+        audio,
+        samplerate=1000,
+        embedding=SpeakerEmbedding(
+            model="fake",
+            device="cpu",
+            samplerate=1000,
+            dimensions=2,
+            vector=[1.0, 0.0],
+        ),
+    )
+    save_voice_profile(profile, profile_path)
+
+    class FakeScorer:
+        def __init__(self, *_args, **_kwargs) -> None:
+            return None
+
+        def score(self, window: np.ndarray, *, samplerate: int) -> WindowActivityScore:
+            del samplerate
+            active = float(np.max(np.abs(window))) > 0.1
+            score = 0.8 if active else 0.1
+            return WindowActivityScore(-20.0, 1.0, score, score)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(cli, "create_backend", lambda *_args, **_kwargs: PassthroughBackend())
+    monkeypatch.setattr(cli, "EcapaTargetActivityScorer", FakeScorer)
+
+    exit_code = cli.main(
+        [
+            "analyze-activity",
+            "--input",
+            str(input_path),
+            "--segments",
+            str(segments_path),
+            "--profile",
+            str(profile_path),
+            "--backend",
+            "passthrough",
+            "--output-dir",
+            str(output_dir),
+            "--blocksize",
+            "10",
+            "--target-window-ms",
+            "20",
+            "--target-hop-ms",
+            "10",
+        ]
+    )
+
+    assert exit_code == 0
+    assert (output_dir / "processed.wav").exists()
+    assert (output_dir / "activity.csv").exists()
+    activity = json.loads((output_dir / "activity.json").read_text(encoding="utf-8"))
+    assert activity["threshold"] > 0.1
+    assert (output_dir / "target_gate.json").exists()
+
+
 def test_doctor_gpu_json(monkeypatch, capsys) -> None:
     monkeypatch.setattr(
         cli,
@@ -272,6 +405,60 @@ def test_doctor_gpu_json(monkeypatch, capsys) -> None:
     assert exit_code == 0
     diagnostics = json.loads(capsys.readouterr().out)
     assert diagnostics["cuda_devices"] == ["RTX 4090"]
+
+
+def test_backend_config_includes_gate_timing() -> None:
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        [
+            "run",
+            "--backend",
+            "gain-gate",
+            "--gate-threshold-db",
+            "-47",
+            "--gate-floor-db",
+            "-55",
+            "--gate-attack-ms",
+            "15",
+            "--gate-release-ms",
+            "350",
+        ]
+    )
+
+    config = cli.backend_config_from_args(args, 48_000)
+
+    assert config.gate_threshold_db == -47
+    assert config.gate_floor_db == -55
+    assert config.gate_attack_ms == 15
+    assert config.gate_release_ms == 350
+
+
+def test_backend_config_includes_target_gate_options() -> None:
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        [
+            "run",
+            "--backend",
+            "gpu-cascade-target-gate",
+            "--profile",
+            "profile.rvi",
+            "--target-gate-config",
+            "target_gate.json",
+            "--target-threshold",
+            "0.42",
+            "--target-hangover-ms",
+            "500",
+            "--target-floor-db",
+            "-75",
+        ]
+    )
+
+    config = cli.backend_config_from_args(args, 48_000)
+
+    assert config.target_gate_config == "target_gate.json"
+    assert config.target_threshold == 0.42
+    assert config.target_hangover_ms == 500
+    assert config.target_floor_db == -75
 
 
 def test_capture_progress_prints_start_talking_once(capsys) -> None:

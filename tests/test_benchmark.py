@@ -4,6 +4,7 @@ import numpy as np
 
 from rvi.backends import PassthroughBackend
 from rvi.benchmark import compute_benchmark_metrics, process_audio_offline, write_report
+from rvi.segments import CaptureSegment, TARGET_SILENT, TARGET_SPEECH
 from rvi.wav import read_wav, write_wav
 
 
@@ -44,6 +45,30 @@ def test_benchmark_metrics_noise_attenuation() -> None:
     assert metrics.real_time_factor == 0.5
     assert metrics.noise_attenuation_db > 19.0
     assert metrics.output_clipped_samples == 0
+
+
+def test_benchmark_metrics_include_labeled_segments() -> None:
+    input_audio = np.ones((200, 1), dtype=np.float32) * 0.2
+    output_audio = input_audio.copy()
+    output_audio[:100] *= 0.1
+    segments = [
+        CaptureSegment(TARGET_SILENT, 0.0, 1.0),
+        CaptureSegment(TARGET_SPEECH, 1.0, 2.0),
+    ]
+
+    metrics = compute_benchmark_metrics(
+        backend_name="test",
+        input_audio=input_audio,
+        output_audio=output_audio,
+        samplerate=100,
+        process_seconds=0.5,
+        noise_seconds=0.5,
+        segments=segments,
+    )
+
+    assert metrics.segment_metrics is not None
+    assert metrics.segment_metrics["target_silent_attenuation_db"] > 19.0
+    assert abs(metrics.segment_metrics["target_speech_rms_delta_db"]) < 0.1
 
 
 def test_write_report(tmp_path) -> None:

@@ -322,6 +322,15 @@ def format_stats(stats: dict[str, float | int]) -> str:
                 f"gpu_errors={stats.get('backend_errors', 0)}",
             ]
         )
+    if "backend_target_gate" in stats:
+        parts.extend(
+            [
+                f"target_score={stats.get('backend_target_score', 0.0):.3f}",
+                f"target_sim={stats.get('backend_target_similarity', 0.0):.3f}",
+                f"target_thr={stats.get('backend_target_threshold', 0.0):.3f}",
+                f"target_avg={stats.get('backend_target_score_avg_ms', 0.0):.1f}ms",
+            ]
+        )
     return " ".join(parts)
 
 

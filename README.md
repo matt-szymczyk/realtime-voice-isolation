@@ -59,6 +59,12 @@ rvi capture --input "<mic>" --duration 30 --noise-seconds 5 --output captures/ro
 
 During capture the CLI prints the noise-only phase and a `START TALKING NOW` cue when the noise window has passed.
 
+Record a labeled target-gate capture with explicit speak/silent regions:
+
+```bash
+rvi capture-script --input "<mic>" --output captures/target_gate_room.wav
+```
+
 Process a capture through one backend:
 
 ```bash
@@ -69,6 +75,12 @@ Benchmark several backends and write A/B WAV files plus `report.json`:
 
 ```bash
 rvi bench --input captures/room.wav --profile profile.rvi --backends passthrough,gain-gate,gpu-cascade --output-dir bench/run1
+```
+
+Analyze target-speaker activity from a labeled capture:
+
+```bash
+rvi analyze-activity --input captures/target_gate_room.wav --segments captures/target_gate_room.json --profile profile_gpu.rvi --backend gpu-cascade --output-dir bench/activity
 ```
 
 List available backends:
@@ -180,10 +192,15 @@ Use headphones or low speaker volume during live passthrough to avoid feedback.
 - `target-speaker`: experimental placeholder for future target-speaker isolation. It loads the local profile metadata and performs conservative profile-aware level control, but it is not an AI isolation model yet.
 - `gpu-cascade`: experimental high-latency backend for RTX-class testing. It uses ClearVoice/MossFormer speech separation and ECAPA speaker similarity when the optional GPU stack and a v2 profile are available. If the optional stack is missing, it fails clearly instead of silently falling back.
 - `gpu-cascade-gate`: runs `gpu-cascade` first, then applies the configured gain gate to suppress residual room noise between phrases.
+- `gpu-cascade-target-gate`: runs `gpu-cascade`, scores sliding windows against the enrolled ECAPA speaker embedding, then opens a smoothed gate only when the target speaker appears active. This is experimental and intentionally higher latency.
 
 ## Benchmarking
 
 Personal listening is still the final judge, but use `rvi bench` before comparing model changes. The default capture protocol assumes the first 5 seconds contain only the TV/music/room noise, followed by your voice over that same noise. The benchmark report includes real-time factor, noise-only attenuation, speech segment RMS change, clipping, backend model timing, and per-backend errors.
+
+Research notes for target-speaker VAD, adaptive embeddings, and future backend ideas live in [docs/research-notes.md](docs/research-notes.md).
+
+The exact RTX 4090 configuration that produced the first subjectively excellent live result is recorded in [docs/known-good-rtx4090.md](docs/known-good-rtx4090.md). Treat it as the quality baseline before tuning latency.
 
 Profiles saved by `rvi enroll` now use v2 and include a compact 16 kHz mono enrollment waveform. Existing v1 profiles still load, but `gpu-cascade` requires a v2 profile. To add an ECAPA embedding during enrollment:
 
@@ -201,6 +218,26 @@ Run the hybrid GPU plus gate backend:
 
 ```bash
 rvi bench --input captures/room.wav --profile profile_gpu.rvi --backends passthrough,gain-gate,gpu-cascade,gpu-cascade-gate --output-dir bench/room_gpu_hybrid --noise-seconds 5 --gate-threshold-db -38 --chunk-ms 3000 --overlap-ms 500 --device cuda:0
+```
+
+Run the labeled target-gate benchmark flow:
+
+```bash
+rvi capture-script --input 1 --output captures/target_gate_room.wav
+rvi analyze-activity --input captures/target_gate_room.wav --segments captures/target_gate_room.json --profile profile_gpu_clean.rvi --backend gpu-cascade --output-dir bench/activity --chunk-ms 3000 --overlap-ms 500 --device cuda:0
+rvi bench --input captures/target_gate_room.wav --segments captures/target_gate_room.json --profile profile_gpu_clean.rvi --backends gain-gate,gpu-cascade-gate,gpu-cascade-target-gate --output-dir bench/target_gate --target-gate-config bench/activity/target_gate.json --chunk-ms 3000 --overlap-ms 500 --device cuda:0
+```
+
+Live target-gate run:
+
+```bash
+rvi run --input 1 --output 8 --profile profile_gpu_clean.rvi --backend gpu-cascade-target-gate --target-gate-config bench/activity/target_gate.json --samplerate 48000 --latency high --queue-ms 10000 --chunk-ms 3000 --overlap-ms 500 --device cuda:0
+```
+
+For smoother live testing, use a gentler post-gate floor and a longer release:
+
+```bash
+rvi run --input "<mic>" --output "<headphones>" --profile profile_gpu.rvi --backend gpu-cascade-gate --samplerate 48000 --latency high --queue-ms 8000 --chunk-ms 3000 --overlap-ms 500 --gate-threshold-db -50 --gate-floor-db -55 --gate-release-ms 350
 ```
 
 If the post-enhanced output sounds metallic, rerun with:

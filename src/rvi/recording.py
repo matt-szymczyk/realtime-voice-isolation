@@ -3,7 +3,7 @@ from __future__ import annotations
 import queue
 import time
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 import numpy as np
 
@@ -30,6 +30,7 @@ def record_audio(
     blocksize: int,
     input_device: int | None = None,
     noise_seconds: float | None = None,
+    phase_resolver: Callable[[float], str] | None = None,
     progress_callback: RecordingProgressCallback | None = None,
 ) -> RecordingResult:
     if duration_seconds <= 0:
@@ -73,7 +74,7 @@ def record_audio(
         while time.perf_counter() < deadline:
             now = time.perf_counter()
             elapsed = min(duration_seconds, max(0.0, now - started))
-            phase = capture_phase(elapsed, noise_seconds)
+            phase = phase_resolver(elapsed) if phase_resolver is not None else capture_phase(elapsed, noise_seconds)
             reported_second = int(elapsed)
             if progress_callback is not None and (
                 phase != last_phase or reported_second != last_reported_second
@@ -89,6 +90,7 @@ def record_audio(
 
     if (
         progress_callback is not None
+        and phase_resolver is None
         and noise_seconds is not None
         and duration_seconds >= noise_seconds
         and last_phase != "voice"

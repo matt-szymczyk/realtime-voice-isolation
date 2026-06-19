@@ -3,11 +3,18 @@ from __future__ import annotations
 import queue
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 import numpy as np
 
+from rvi.activity import (
+    EcapaTargetActivityScorer,
+    TargetActivityGate,
+    TargetActivityScorerProtocol,
+    TargetGateConfig,
+    load_target_gate_config,
+)
 from rvi.embedding import EcapaEncoder, cosine_similarity
 from rvi.profile import (
     ENROLLMENT_AUDIO_SAMPLERATE,
@@ -46,6 +53,15 @@ class BackendConfig:
     device: str = "cuda:0"
     gpu_require_embedding: bool = True
     gpu_post_enhance: bool = True
+    target_gate_config: str | None = None
+    target_threshold: float | None = None
+    target_window_ms: float | None = None
+    target_hop_ms: float | None = None
+    target_attack_ms: float | None = None
+    target_release_ms: float | None = None
+    target_hangover_ms: float | None = None
+    target_floor_db: float | None = None
+    target_energy_floor_db: float | None = None
 
 
 class PassthroughBackend:
@@ -359,6 +375,53 @@ class GpuCascadeGateBackend:
         return np.concatenate(outputs, axis=0).astype(np.float32, copy=False)
 
 
+class GpuCascadeTargetGateBackend:
+    name = "gpu-cascade-target-gate"
+
+    def __init__(
+        self,
+        profile: VoiceProfile | None,
+        config: BackendConfig,
+        *,
+        runner: GpuCascadeRunner | None = None,
+        activity_scorer: TargetActivityScorerProtocol | None = None,
+    ) -> None:
+        self._cascade = GpuCascadeBackend(profile, config, runner=runner)
+        self._target_config = target_gate_config_from_backend_config(config)
+        scorer = activity_scorer or EcapaTargetActivityScorer(
+            profile,
+            config=self._target_config,
+            device=config.device,
+        )
+        self._target_gate = TargetActivityGate(
+            samplerate=config.samplerate,
+            config=self._target_config,
+            scorer=scorer,
+        )
+
+    def process(self, block: np.ndarray) -> np.ndarray:
+        return self._target_gate.process(self._cascade.process(block))
+
+    def process_offline(self, audio: np.ndarray) -> np.ndarray:
+        processed = self._cascade.process_offline(audio)
+        return self._target_gate.process_offline(processed)
+
+    def flush(self) -> np.ndarray:
+        flushed = self._cascade.flush()
+        if flushed.shape[0] > 0:
+            _ = self._target_gate.process(flushed)
+        return self._target_gate.flush()
+
+    def stats_snapshot(self) -> dict[str, float | int]:
+        snapshot = self._cascade.stats_snapshot()
+        snapshot.update(self._target_gate.stats_snapshot())
+        return snapshot
+
+    def close(self) -> None:
+        self._cascade.close()
+        self._target_gate.close()
+
+
 class ClearVoiceSeparationRunner:
     def __init__(
         self,
@@ -474,7 +537,14 @@ def _batch_output(output: np.ndarray) -> np.ndarray:
 
 
 def available_backend_names() -> tuple[str, ...]:
-    return ("passthrough", "gain-gate", "target-speaker", "gpu-cascade", "gpu-cascade-gate")
+    return (
+        "passthrough",
+        "gain-gate",
+        "target-speaker",
+        "gpu-cascade",
+        "gpu-cascade-gate",
+        "gpu-cascade-target-gate",
+    )
 
 
 def create_backend(
@@ -494,9 +564,34 @@ def create_backend(
         return GpuCascadeBackend(profile, config)
     if normalized in {"gpu-cascade-gate", "gpu-hybrid", "gpu-hybrid-gate"}:
         return GpuCascadeGateBackend(profile, config)
+    if normalized in {"gpu-cascade-target-gate", "gpu-target-gate", "target-gate"}:
+        return GpuCascadeTargetGateBackend(profile, config)
 
     choices = ", ".join(available_backend_names())
     raise ValueError(f"Unknown backend {name!r}. Available backends: {choices}.")
+
+
+def target_gate_config_from_backend_config(config: BackendConfig) -> TargetGateConfig:
+    target_config = (
+        load_target_gate_config(config.target_gate_config)
+        if config.target_gate_config is not None
+        else TargetGateConfig()
+    )
+    return replace(
+        target_config,
+        threshold=config.target_threshold if config.target_threshold is not None else target_config.threshold,
+        window_ms=config.target_window_ms if config.target_window_ms is not None else target_config.window_ms,
+        hop_ms=config.target_hop_ms if config.target_hop_ms is not None else target_config.hop_ms,
+        attack_ms=config.target_attack_ms if config.target_attack_ms is not None else target_config.attack_ms,
+        release_ms=config.target_release_ms if config.target_release_ms is not None else target_config.release_ms,
+        hangover_ms=config.target_hangover_ms if config.target_hangover_ms is not None else target_config.hangover_ms,
+        floor_db=config.target_floor_db if config.target_floor_db is not None else target_config.floor_db,
+        energy_floor_db=(
+            config.target_energy_floor_db
+            if config.target_energy_floor_db is not None
+            else target_config.energy_floor_db
+        ),
+    )
 
 
 def db_to_amplitude(db: float) -> float:

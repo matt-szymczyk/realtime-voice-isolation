@@ -5,10 +5,12 @@ from rvi.backends import (
     GainGateBackend,
     GpuCascadeBackend,
     GpuCascadeGateBackend,
+    GpuCascadeTargetGateBackend,
     PassthroughBackend,
     available_backend_names,
     create_backend,
 )
+from rvi.activity import WindowActivityScore
 from rvi.profile import create_voice_profile
 
 
@@ -43,6 +45,7 @@ def test_create_backend_rejects_unknown_backend() -> None:
 
 def test_gpu_cascade_gate_is_listed() -> None:
     assert "gpu-cascade-gate" in available_backend_names()
+    assert "gpu-cascade-target-gate" in available_backend_names()
 
 
 def test_gpu_cascade_offline_uses_chunk_runner() -> None:
@@ -119,3 +122,61 @@ def test_gpu_cascade_gate_applies_post_gate_offline() -> None:
     assert float(np.max(np.abs(processed[:50]))) < 0.001
     assert float(np.max(np.abs(processed[50:]))) > 0.1
     assert stats["backend_hybrid_gate"] == 1
+
+
+def test_gpu_cascade_target_gate_applies_activity_gate_offline() -> None:
+    class FakeRunner:
+        def process_chunk(self, chunk: np.ndarray, *, samplerate: int) -> np.ndarray:
+            del samplerate
+            return chunk
+
+        def close(self) -> None:
+            return None
+
+    class FakeActivityScorer:
+        def score(self, audio: np.ndarray, *, samplerate: int) -> WindowActivityScore:
+            del samplerate
+            is_active = float(np.max(np.abs(audio))) > 0.1
+            return WindowActivityScore(
+                rms_db=-20.0 if is_active else -80.0,
+                energy_score=1.0 if is_active else 0.0,
+                similarity=0.9 if is_active else 0.1,
+                target_score=0.9 if is_active else 0.1,
+            )
+
+        def close(self) -> None:
+            return None
+
+    quiet = np.ones((50, 1), dtype=np.float32) * 0.001
+    voice = np.ones((50, 1), dtype=np.float32) * 0.25
+    audio = np.concatenate([quiet, voice], axis=0)
+    profile = create_voice_profile(voice, samplerate=1000)
+    backend = GpuCascadeTargetGateBackend(
+        profile,
+        BackendConfig(
+            samplerate=1000,
+            blocksize=10,
+            chunk_ms=20,
+            overlap_ms=0,
+            target_threshold=0.5,
+            target_window_ms=20,
+            target_hop_ms=10,
+            target_attack_ms=0,
+            target_release_ms=0,
+            target_hangover_ms=0,
+            target_floor_db=-80,
+        ),
+        runner=FakeRunner(),
+        activity_scorer=FakeActivityScorer(),
+    )
+
+    try:
+        processed = backend.process_offline(audio)
+        stats = backend.stats_snapshot()
+    finally:
+        backend.close()
+
+    assert processed.shape == audio.shape
+    assert float(np.max(np.abs(processed[:40]))) < 0.001
+    assert float(np.mean(np.abs(processed[60:]))) > 0.1
+    assert stats["backend_target_gate"] == 1

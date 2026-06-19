@@ -10,6 +10,7 @@ import numpy as np
 
 from rvi.audio import coerce_output_block
 from rvi.profile import VoiceProfile, ensure_2d_float32, rms
+from rvi.segments import CaptureSegment, TARGET_SILENT, TARGET_SPEECH, segment_frame_bounds
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +38,7 @@ class BenchmarkMetrics:
     speech_segment_rms_ratio_db: float
     ecapa_similarity_before: float | None = None
     ecapa_similarity_after: float | None = None
+    segment_metrics: dict[str, float | int] | None = None
     error: str | None = None
 
 
@@ -74,6 +76,7 @@ def compute_benchmark_metrics(
     process_seconds: float,
     noise_seconds: float,
     profile: VoiceProfile | None = None,
+    segments: list[CaptureSegment] | None = None,
     ecapa_similarity_before: float | None = None,
     ecapa_similarity_after: float | None = None,
     error: str | None = None,
@@ -118,6 +121,16 @@ def compute_benchmark_metrics(
         speech_segment_rms_ratio_db=speech_segment_rms_ratio_db,
         ecapa_similarity_before=ecapa_similarity_before,
         ecapa_similarity_after=ecapa_similarity_after,
+        segment_metrics=(
+            compute_segment_metrics(
+                input_mono,
+                output_mono,
+                samplerate=samplerate,
+                segments=segments,
+            )
+            if segments
+            else None
+        ),
         error=error,
     )
 
@@ -132,8 +145,121 @@ def write_report(path: str | Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
 
 
+def compute_segment_metrics(
+    input_mono: np.ndarray,
+    output_mono: np.ndarray,
+    *,
+    samplerate: int,
+    segments: list[CaptureSegment],
+    onset_seconds: float = 0.5,
+    hangover_seconds: float = 0.5,
+) -> dict[str, float | int]:
+    frames = min(len(input_mono), len(output_mono))
+    input_mono = np.asarray(input_mono[:frames], dtype=np.float32)
+    output_mono = np.asarray(output_mono[:frames], dtype=np.float32)
+
+    target_speech_input = _labeled_audio(input_mono, segments, samplerate, frames, {TARGET_SPEECH})
+    target_speech_output = _labeled_audio(output_mono, segments, samplerate, frames, {TARGET_SPEECH})
+    target_silent_input = _labeled_audio(input_mono, segments, samplerate, frames, {TARGET_SILENT})
+    target_silent_output = _labeled_audio(output_mono, segments, samplerate, frames, {TARGET_SILENT})
+    onset_input = _edge_audio(
+        input_mono,
+        segments,
+        samplerate,
+        frames,
+        labels={TARGET_SPEECH},
+        edge_seconds=onset_seconds,
+        from_start=True,
+    )
+    onset_output = _edge_audio(
+        output_mono,
+        segments,
+        samplerate,
+        frames,
+        labels={TARGET_SPEECH},
+        edge_seconds=onset_seconds,
+        from_start=True,
+    )
+    hangover_input = _edge_audio(
+        input_mono,
+        segments,
+        samplerate,
+        frames,
+        labels={TARGET_SILENT},
+        edge_seconds=hangover_seconds,
+        from_start=True,
+    )
+    hangover_output = _edge_audio(
+        output_mono,
+        segments,
+        samplerate,
+        frames,
+        labels={TARGET_SILENT},
+        edge_seconds=hangover_seconds,
+        from_start=True,
+    )
+
+    return {
+        "target_speech_seconds": len(target_speech_input) / float(samplerate),
+        "target_silent_seconds": len(target_silent_input) / float(samplerate),
+        "target_silent_attenuation_db": amplitude_to_db(rms(target_silent_input))
+        - amplitude_to_db(rms(target_silent_output)),
+        "target_speech_rms_delta_db": amplitude_to_db(rms(target_speech_output))
+        - amplitude_to_db(rms(target_speech_input)),
+        "phrase_onset_rms_delta_db": amplitude_to_db(rms(onset_output)) - amplitude_to_db(rms(onset_input)),
+        "hangover_bleed_attenuation_db": amplitude_to_db(rms(hangover_input)) - amplitude_to_db(rms(hangover_output)),
+    }
+
+
 def amplitude_to_db(value: float) -> float:
     return float(20.0 * np.log10(max(float(value), 1e-12)))
+
+
+def _labeled_audio(
+    audio: np.ndarray,
+    segments: list[CaptureSegment],
+    samplerate: int,
+    total_frames: int,
+    labels: set[str],
+) -> np.ndarray:
+    chunks = []
+    for segment in segments:
+        if segment.label not in labels:
+            continue
+        start, end = segment_frame_bounds(segment, samplerate=samplerate, total_frames=total_frames)
+        if end > start:
+            chunks.append(audio[start:end])
+    if not chunks:
+        return np.zeros(0, dtype=np.float32)
+    return np.concatenate(chunks).astype(np.float32, copy=False)
+
+
+def _edge_audio(
+    audio: np.ndarray,
+    segments: list[CaptureSegment],
+    samplerate: int,
+    total_frames: int,
+    *,
+    labels: set[str],
+    edge_seconds: float,
+    from_start: bool,
+) -> np.ndarray:
+    chunks = []
+    edge_frames = max(1, int(round(edge_seconds * samplerate)))
+    for segment in segments:
+        if segment.label not in labels:
+            continue
+        start, end = segment_frame_bounds(segment, samplerate=samplerate, total_frames=total_frames)
+        if end <= start:
+            continue
+        if from_start:
+            edge_start, edge_end = start, min(end, start + edge_frames)
+        else:
+            edge_start, edge_end = max(start, end - edge_frames), end
+        chunks.append(audio[edge_start:edge_end])
+    if not chunks:
+        return np.zeros(0, dtype=np.float32)
+    return np.concatenate(chunks).astype(np.float32, copy=False)
 
 
 def fit_audio_length(audio: np.ndarray, frames: int) -> np.ndarray:
