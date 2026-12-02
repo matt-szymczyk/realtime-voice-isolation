@@ -1,5 +1,17 @@
 # Research Notes
 
+## Stream-TSE alpha decision (June 2026)
+
+RVI now has a clean-room causal Conv-TasNet/TCN implementation conditioned by fixed ECAPA embeddings. It borrows the
+high-level causal target-speaker extraction pattern from SpeakerBeam-SS, Personalized PercepNet, VoiceFilter-Lite,
+and DENSE without copying their code or weights. The implementation processes 10 ms frames, carries explicit causal
+state, trains target-absent examples toward silence, and uses no external gate.
+
+The first RTX 4090 runtime benchmark of the default 2.24M-parameter TCN measured eager p95 frame time of 6.82 ms and
+RTF 0.544. Fixed-shape CUDA graph replay reduced this to p95 0.78 ms and RTF 0.058, so the planned S4D fallback is not
+needed unless trained-model quality or later architecture growth changes the compute profile. MossFormer remains the
+quality baseline until Stream-TSE weights pass the documented offline and live acceptance tests.
+
 These notes track papers and implementation ideas for improving target-speaker isolation beyond the gain gate and GPU cascade prototypes.
 
 ## Current Problem

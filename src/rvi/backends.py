@@ -62,6 +62,7 @@ class BackendConfig:
     target_hangover_ms: float | None = None
     target_floor_db: float | None = None
     target_energy_floor_db: float | None = None
+    model_path: str | None = None
 
 
 class PassthroughBackend:
@@ -544,6 +545,7 @@ def available_backend_names() -> tuple[str, ...]:
         "gpu-cascade",
         "gpu-cascade-gate",
         "gpu-cascade-target-gate",
+        "stream-tse",
     )
 
 
@@ -566,6 +568,10 @@ def create_backend(
         return GpuCascadeGateBackend(profile, config)
     if normalized in {"gpu-cascade-target-gate", "gpu-target-gate", "target-gate"}:
         return GpuCascadeTargetGateBackend(profile, config)
+    if normalized == "stream-tse":
+        from rvi.stream_backend import StreamTseBackend
+
+        return StreamTseBackend(profile, config)
 
     choices = ", ".join(available_backend_names())
     raise ValueError(f"Unknown backend {name!r}. Available backends: {choices}.")

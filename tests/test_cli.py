@@ -407,6 +407,28 @@ def test_doctor_gpu_json(monkeypatch, capsys) -> None:
     assert diagnostics["cuda_devices"] == ["RTX 4090"]
 
 
+def test_stream_cli_options_parse() -> None:
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        [
+            "run",
+            "--backend",
+            "stream-tse",
+            "--profile",
+            "voice.rvi",
+            "--model",
+            "models/stream-tse-v0",
+            "--samplerate",
+            "48000",
+            "--blocksize",
+            "480",
+        ]
+    )
+    config = cli.backend_config_from_args(args, args.samplerate)
+    assert config.model_path == "models/stream-tse-v0"
+    assert config.samplerate == 48000
+
+
 def test_backend_config_includes_gate_timing() -> None:
     parser = cli.build_parser()
     args = parser.parse_args(

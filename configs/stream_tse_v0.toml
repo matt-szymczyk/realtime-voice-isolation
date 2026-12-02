@@ -1,0 +1,24 @@
+[model]
+sample_rate = 16000
+frame_size = 160
+encoder_kernel = 320
+encoder_channels = 512
+bottleneck_channels = 128
+hidden_channels = 256
+repeats = 3
+blocks_per_repeat = 8
+embedding_dim = 192
+tcn_kernel = 3
+
+[training]
+device = "cuda:0"
+seed = 1337
+sequence_seconds = 4.0
+samples_per_epoch = 10000
+batch_size = 16
+accumulation_steps = 2
+workers = 4
+learning_rate = 0.0003
+gradient_clip = 5.0
+epochs = 100
+early_stopping_patience = 10

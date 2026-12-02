@@ -11,10 +11,11 @@ Recorded on 2026-06-19 with an RTX 4090. This recipe produced the first subjecti
 
 ## Reproduction
 
-Record the labeled room capture. Follow the CLI cues exactly: stay silent in `noise` and `target_silent` sections, and speak naturally in `target_speech` sections.
+Enroll a clean profile using only the target speaker's voice, then record the labeled room capture. Follow the CLI cues exactly: stay silent in `noise` and `target_silent` sections, and speak naturally in `target_speech` sections.
 
 ```powershell
-rvi capture-script --input 1 --output captures\target_gate_room.wav
+rvi enroll --input "<microphone>" --duration 20 --output profile_gpu_clean.rvi --embedder ecapa --device cuda:0
+rvi capture-script --input "<microphone>" --output captures\target_gate_room.wav
 ```
 
 Analyze the separated output and generate the target gate configuration:
@@ -40,7 +41,7 @@ lookahead_ms    0
 Run the live backend:
 
 ```powershell
-rvi run --input 1 --output 7 --profile profile_gpu_clean.rvi --backend gpu-cascade-target-gate --target-gate-config bench\activity\target_gate.json --samplerate 48000 --latency high --queue-ms 10000 --chunk-ms 3000 --overlap-ms 500 --device cuda:0
+rvi run --input "<microphone>" --output "<headphones>" --profile profile_gpu_clean.rvi --backend gpu-cascade-target-gate --target-gate-config bench\activity\target_gate.json --samplerate 48000 --latency high --queue-ms 10000 --chunk-ms 3000 --overlap-ms 500 --device cuda:0
 ```
 
 ## Observed Runtime

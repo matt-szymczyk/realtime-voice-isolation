@@ -18,6 +18,15 @@ class AudioBlock:
 
 
 @dataclass(slots=True)
+class OutputBlock:
+    data: np.ndarray
+    captured_at: float
+    process_ms: float
+    input_queue_ms: float
+    ready_at: float
+
+
+@dataclass(slots=True)
 class PipelineStats:
     start_time: float = field(default_factory=time.perf_counter)
     callbacks: int = 0
@@ -36,8 +45,15 @@ class PipelineStats:
     worker_errors: int = 0
     process_latency_total_ms: float = 0.0
     process_latency_max_ms: float = 0.0
+    process_latency_samples_ms: list[float] = field(default_factory=list)
     end_to_end_latency_total_ms: float = 0.0
     end_to_end_latency_max_ms: float = 0.0
+    input_queue_latency_total_ms: float = 0.0
+    input_queue_latency_max_ms: float = 0.0
+    output_queue_latency_total_ms: float = 0.0
+    output_queue_latency_max_ms: float = 0.0
+    portaudio_input_latency_ms: float = 0.0
+    portaudio_output_latency_ms: float = 0.0
     latency_samples: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -56,17 +72,41 @@ class PipelineStats:
             self.input_blocks += 1
             self.frames_in += frames
 
-    def mark_output(self, frames: int, captured_at: float, process_ms: float) -> None:
+    def mark_output(
+        self,
+        frames: int,
+        captured_at: float,
+        process_ms: float,
+        input_queue_ms: float,
+        ready_at: float,
+    ) -> None:
         now = time.perf_counter()
         end_to_end_ms = (now - captured_at) * 1000.0
+        output_queue_ms = (now - ready_at) * 1000.0
         with self._lock:
             self.output_blocks += 1
             self.frames_out += frames
             self.latency_samples += 1
             self.process_latency_total_ms += process_ms
             self.process_latency_max_ms = max(self.process_latency_max_ms, process_ms)
+            if len(self.process_latency_samples_ms) >= 4096:
+                del self.process_latency_samples_ms[:2048]
+            self.process_latency_samples_ms.append(process_ms)
             self.end_to_end_latency_total_ms += end_to_end_ms
             self.end_to_end_latency_max_ms = max(self.end_to_end_latency_max_ms, end_to_end_ms)
+            self.input_queue_latency_total_ms += input_queue_ms
+            self.input_queue_latency_max_ms = max(self.input_queue_latency_max_ms, input_queue_ms)
+            self.output_queue_latency_total_ms += output_queue_ms
+            self.output_queue_latency_max_ms = max(self.output_queue_latency_max_ms, output_queue_ms)
+
+    def set_portaudio_latency(self, latency: Any) -> None:
+        if isinstance(latency, (tuple, list)) and len(latency) == 2:
+            input_latency, output_latency = latency
+        else:
+            input_latency = output_latency = latency or 0.0
+        with self._lock:
+            self.portaudio_input_latency_ms = float(input_latency) * 1000.0
+            self.portaudio_output_latency_ms = float(output_latency) * 1000.0
 
     def mark_input_drop(self, frames: int) -> None:
         with self._lock:
@@ -93,6 +133,7 @@ class PipelineStats:
             underruns = self.output_starvations + self.portaudio_output_underflows
             overruns = self.input_queue_drops + self.portaudio_input_overflows
             dropped_frames = self.input_frames_dropped + self.output_frames_dropped
+            process_values = np.asarray(self.process_latency_samples_ms, dtype=np.float64)
             return {
                 "elapsed_seconds": elapsed,
                 "callbacks": self.callbacks,
@@ -114,8 +155,16 @@ class PipelineStats:
                 "worker_errors": self.worker_errors,
                 "average_process_ms": self.process_latency_total_ms / latency_samples,
                 "max_process_ms": self.process_latency_max_ms,
+                "process_p50_ms": float(np.percentile(process_values, 50)) if process_values.size else 0.0,
+                "process_p95_ms": float(np.percentile(process_values, 95)) if process_values.size else 0.0,
                 "average_end_to_end_ms": self.end_to_end_latency_total_ms / latency_samples,
                 "max_end_to_end_ms": self.end_to_end_latency_max_ms,
+                "average_input_queue_ms": self.input_queue_latency_total_ms / latency_samples,
+                "max_input_queue_ms": self.input_queue_latency_max_ms,
+                "average_output_queue_ms": self.output_queue_latency_total_ms / latency_samples,
+                "max_output_queue_ms": self.output_queue_latency_max_ms,
+                "portaudio_input_latency_ms": self.portaudio_input_latency_ms,
+                "portaudio_output_latency_ms": self.portaudio_output_latency_ms,
                 "input_blocks_per_second": self.input_blocks / elapsed,
                 "output_blocks_per_second": self.output_blocks / elapsed,
             }
@@ -153,7 +202,7 @@ class RealTimePipeline:
             raise ValueError("queue-ms must be greater than zero.")
         max_blocks = max(2, int(round(queue_ms / (1000.0 * blocksize / samplerate))))
         self._input_queue: queue.Queue[AudioBlock] = queue.Queue(maxsize=max_blocks)
-        self._output_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=max_blocks)
+        self._output_queue: queue.Queue[OutputBlock] = queue.Queue(maxsize=max_blocks)
         self._running = threading.Event()
         self._worker: threading.Thread | None = None
         self._stream: Any | None = None
@@ -178,6 +227,7 @@ class RealTimePipeline:
                 callback=self._callback,
             )
             self._stream.start()
+            self.stats.set_portaudio_latency(getattr(self._stream, "latency", 0.0))
         except Exception:
             self._running.clear()
             if self._stream is not None:
@@ -204,7 +254,7 @@ class RealTimePipeline:
     def _callback(self, indata: np.ndarray, outdata: np.ndarray, frames: int, _time: Any, status: Any) -> None:
         self.stats.mark_callback(status)
 
-        block = AudioBlock(indata.copy(), time.perf_counter())
+        block = AudioBlock(indata.copy(), time.perf_counter() - frames / float(self.samplerate))
         try:
             self._input_queue.put_nowait(block)
             self.stats.mark_input(frames)
@@ -225,8 +275,15 @@ class RealTimePipeline:
             self.stats.mark_starvation()
             return
 
-        if processed.shape == outdata.shape:
-            outdata[:] = processed
+        if processed.data.shape == outdata.shape:
+            outdata[:] = processed.data
+            self.stats.mark_output(
+                frames,
+                processed.captured_at,
+                processed.process_ms,
+                processed.input_queue_ms,
+                processed.ready_at,
+            )
         else:
             outdata.fill(0.0)
             self.stats.mark_starvation()
@@ -239,28 +296,30 @@ class RealTimePipeline:
                 continue
 
             try:
+                input_queue_ms = (time.perf_counter() - block.captured_at) * 1000.0
                 started = time.perf_counter()
                 processed = self.backend.process(block.data)
                 process_ms = (time.perf_counter() - started) * 1000.0
                 processed = coerce_output_block(processed, self.output_channels)
-                if self._put_output(processed):
-                    self.stats.mark_output(processed.shape[0], block.captured_at, process_ms)
+                self._put_output(
+                    OutputBlock(processed, block.captured_at, process_ms, input_queue_ms, time.perf_counter())
+                )
             except Exception:
                 self.stats.mark_worker_error()
 
-    def _put_output(self, block: np.ndarray) -> bool:
+    def _put_output(self, block: OutputBlock) -> bool:
         try:
             self._output_queue.put_nowait(block)
             return True
         except queue.Full:
             dropped = self._drop_oldest(self._output_queue)
             if dropped is not None:
-                self.stats.mark_output_drop(dropped.shape[0])
+                self.stats.mark_output_drop(dropped.data.shape[0])
             try:
                 self._output_queue.put_nowait(block)
                 return True
             except queue.Full:
-                self.stats.mark_output_drop(block.shape[0])
+                self.stats.mark_output_drop(block.data.shape[0])
                 return False
 
     @staticmethod
@@ -306,6 +365,8 @@ def format_stats(stats: dict[str, float | int]) -> str:
         f"latency_avg={stats['average_end_to_end_ms']:.1f}ms",
         f"latency_max={stats['max_end_to_end_ms']:.1f}ms",
         f"process_avg={stats['average_process_ms']:.2f}ms",
+        f"queue=in:{stats.get('average_input_queue_ms', 0.0):.1f} out:{stats.get('average_output_queue_ms', 0.0):.1f}ms",
+        f"pa=in:{stats.get('portaudio_input_latency_ms', 0.0):.1f} out:{stats.get('portaudio_output_latency_ms', 0.0):.1f}ms",
         f"underruns={stats['underruns']}",
         f"overruns={stats['overruns']}",
         f"drops=in:{stats['input_queue_drops']} out:{stats['output_queue_drops']}",
@@ -329,6 +390,17 @@ def format_stats(stats: dict[str, float | int]) -> str:
                 f"target_sim={stats.get('backend_target_similarity', 0.0):.3f}",
                 f"target_thr={stats.get('backend_target_threshold', 0.0):.3f}",
                 f"target_avg={stats.get('backend_target_score_avg_ms', 0.0):.1f}ms",
+            ]
+        )
+    if "backend_stream_frames" in stats:
+        parts.extend(
+            [
+                f"stream_frames={stats['backend_stream_frames']}",
+                f"frame_p95={stats.get('backend_frame_p95_ms', 0.0):.2f}ms",
+                f"deadline_miss={stats.get('backend_deadline_misses', 0)}",
+                f"model_delay={stats.get('backend_model_delay_ms', 0.0):.1f}ms",
+                f"rtf={stats.get('backend_rtf', 0.0):.3f}",
+                f"activity={stats.get('backend_target_activity', 0.0):.3f}",
             ]
         )
     return " ".join(parts)

@@ -1,39 +1,70 @@
 [build-system]
-requires = ["hatchling>=1.24"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
 name = "realtime-voice-isolation"
-version = "0.1.0"
-description = "Minimal real-time microphone processing prototype with pluggable audio backends."
+version = "0.2.0"
+description = "Local real-time microphone processing and target-speaker isolation."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [
   { name = "realtime-voice-isolation contributors" }
 ]
 dependencies = [
-  "numpy>=1.26",
-  "sounddevice>=0.4.6"
+  "numpy==1.26.4",
+  "sounddevice==0.5.5"
 ]
 
 [project.optional-dependencies]
 dev = [
-  "pytest>=8.0"
+  "pytest==9.1.0"
 ]
 gpu = [
-  "numpy>=1.26,<2",
-  "torch>=2.3",
-  "torchaudio>=2.3",
-  "speechbrain>=1.0",
-  "clearvoice"
+  "numpy==1.26.4",
+  "torch==2.11.0",
+  "torchaudio==2.11.0",
+  "speechbrain==1.1.0",
+  "clearvoice==0.1.2"
+]
+stream = [
+  "numpy==1.26.4",
+  "torch==2.11.0",
+  "safetensors==0.8.0",
+  "torchaudio==2.11.0",
+  "speechbrain==1.1.0",
+]
+train = [
+  "numpy==1.26.4",
+  "torch==2.11.0",
+  "torchaudio==2.11.0",
+  "speechbrain==1.1.0",
+  "safetensors==0.8.0"
 ]
 
 [project.scripts]
 rvi = "rvi.cli:main"
+rvi-train = "rvi.train_cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/rvi"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/src",
+  "/tests",
+  "/configs",
+  "/docs",
+  "/sbom",
+  "/README.md",
+  "/LICENSE",
+  "/THIRD_PARTY_NOTICES.md",
+  "/pyproject.toml",
+  "/setup-windows.ps1",
+  "/build-alpha.ps1",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

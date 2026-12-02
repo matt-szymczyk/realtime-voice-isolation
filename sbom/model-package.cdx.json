@@ -1,0 +1,11 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "metadata": {"component": {"type": "machine-learning-model", "name": "rvi-stream-tse-v0", "version": "0"}},
+  "components": [
+    {"type": "data", "name": "LibriSpeech train-clean-100", "licenses": [{"license": {"id": "CC-BY-4.0"}}]},
+    {"type": "data", "name": "MUSAN", "licenses": [{"license": {"id": "CC-BY-4.0"}}]},
+    {"type": "machine-learning-model", "name": "speechbrain/spkrec-ecapa-voxceleb", "licenses": [{"license": {"id": "Apache-2.0"}}]}
+  ]
+}

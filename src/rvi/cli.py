@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 from typing import Sequence
 
+import numpy as np
+
 from rvi.activity import (
     EcapaTargetActivityScorer,
     activity_frames_as_dicts,
@@ -76,6 +78,20 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_gpu = subparsers.add_parser("doctor-gpu", help="report optional GPU backend setup")
     doctor_gpu.add_argument("--json", action="store_true", help="print diagnostics as JSON")
     doctor_gpu.set_defaults(func=cmd_doctor_gpu)
+
+    doctor_stream = subparsers.add_parser("doctor-stream", help="validate Stream-TSE runtime and model package")
+    doctor_stream.add_argument("--model", required=True, help="Stream-TSE model package directory")
+    doctor_stream.add_argument("--json", action="store_true", help="print diagnostics as JSON")
+    doctor_stream.set_defaults(func=cmd_doctor_stream)
+
+    latency_probe = subparsers.add_parser("latency-probe", help="report model delay and optional device loopback")
+    latency_probe.add_argument("--model", required=True, help="Stream-TSE model package directory")
+    latency_probe.add_argument("--input", dest="input_device", help="loopback input device index or name")
+    latency_probe.add_argument("--output", dest="output_device", help="probe output device index or name")
+    latency_probe.add_argument("--device-roundtrip", action="store_true", help="emit and record a chirp")
+    latency_probe.add_argument("--samplerate", type=int, default=48_000)
+    latency_probe.add_argument("--blocksize", type=int, default=480)
+    latency_probe.set_defaults(func=cmd_latency_probe)
 
     check_settings = subparsers.add_parser(
         "check-settings",
@@ -147,6 +163,7 @@ def build_parser() -> argparse.ArgumentParser:
     process_file.add_argument("--chunk-ms", type=float, default=3000.0, help="gpu-cascade chunk size")
     process_file.add_argument("--overlap-ms", type=float, default=500.0, help="gpu-cascade chunk overlap")
     process_file.add_argument("--device", default="cuda:0", help="model device for gpu-cascade")
+    process_file.add_argument("--model", help="Stream-TSE model package directory")
     process_file.add_argument(
         "--gpu-no-post-enhance",
         action="store_true",
@@ -180,6 +197,7 @@ def build_parser() -> argparse.ArgumentParser:
     bench.add_argument("--chunk-ms", type=float, default=3000.0, help="gpu-cascade chunk size")
     bench.add_argument("--overlap-ms", type=float, default=500.0, help="gpu-cascade chunk overlap")
     bench.add_argument("--device", default="cuda:0", help="model device for gpu-cascade")
+    bench.add_argument("--model", help="Stream-TSE model package directory")
     bench.add_argument(
         "--gpu-no-post-enhance",
         action="store_true",
@@ -245,6 +263,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--chunk-ms", type=float, default=3000.0, help="gpu-cascade chunk size")
     run.add_argument("--overlap-ms", type=float, default=500.0, help="gpu-cascade chunk overlap")
     run.add_argument("--device", default="cuda:0", help="model device for gpu-cascade")
+    run.add_argument("--model", help="Stream-TSE model package directory")
     run.add_argument(
         "--gpu-no-post-enhance",
         action="store_true",
@@ -335,6 +354,43 @@ def cmd_doctor_gpu(args: argparse.Namespace) -> int:
         print("missing:     " + ", ".join(diagnostics["missing"]))
     else:
         print("missing:     none")
+    return 0
+
+
+def cmd_doctor_stream(args: argparse.Namespace) -> int:
+    from rvi.stream_backend import stream_diagnostics
+
+    diagnostics = stream_diagnostics(args.model)
+    if args.json:
+        print(json.dumps(diagnostics, indent=2, sort_keys=True))
+    else:
+        print(f"torch:       {'ok' if diagnostics['torch_installed'] else 'missing'}")
+        print(f"safetensors: {'ok' if diagnostics['safetensors_installed'] else 'missing'}")
+        print(f"model:       {'valid' if diagnostics['model_valid'] else 'invalid'}")
+        if diagnostics.get("model_error"):
+            print(f"model error: {diagnostics['model_error']}")
+    return 0 if diagnostics["model_valid"] and not diagnostics["missing"] else 1
+
+
+def cmd_latency_probe(args: argparse.Namespace) -> int:
+    from rvi.stream_package import verify_model_package
+
+    manifest = verify_model_package(args.model)
+    model_delay_ms = 1000.0 * manifest.algorithmic_delay_samples / manifest.sample_rate
+    print(f"model_algorithmic_delay={model_delay_ms:.2f}ms")
+    if not args.device_roundtrip:
+        print("device_roundtrip=not measured (add --device-roundtrip --input ... --output ...)")
+        return 0
+    input_device = resolve_input_device(args.input_device)
+    output_device = resolve_output_device(args.output_device)
+    roundtrip_ms = measure_device_roundtrip(
+        input_device=input_device,
+        output_device=output_device,
+        samplerate=args.samplerate,
+        blocksize=args.blocksize,
+    )
+    print(f"device_roundtrip={roundtrip_ms:.2f}ms")
+    print(f"estimated_total_with_model={roundtrip_ms + model_delay_ms:.2f}ms")
     return 0
 
 
@@ -732,6 +788,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "gpu-cascade-target-gate",
         "gpu-target-gate",
         "target-gate",
+        "stream-tse",
     } and profile is None:
         raise ValueError(f"The {backend_name} backend requires --profile.")
 
@@ -798,6 +855,7 @@ def backend_config_from_args(args: argparse.Namespace, samplerate: int) -> Backe
         target_hangover_ms=getattr(args, "target_hangover_ms", None),
         target_floor_db=getattr(args, "target_floor_db", None),
         target_energy_floor_db=getattr(args, "target_energy_floor_db", None),
+        model_path=getattr(args, "model", None),
     )
 
 
@@ -832,6 +890,54 @@ def merged_pipeline_stats(pipeline: RealTimePipeline, backend: Any) -> dict[str,
 
 def safe_name(value: str) -> str:
     return "".join(character if character.isalnum() or character in {"-", "_"} else "_" for character in value)
+
+
+def measure_device_roundtrip(
+    *,
+    input_device: int | None,
+    output_device: int | None,
+    samplerate: int,
+    blocksize: int,
+) -> float:
+    from rvi.audio import import_sounddevice
+
+    sd = import_sounddevice()
+    duration_frames = samplerate * 2
+    chirp_frames = max(1, int(round(0.04 * samplerate)))
+    t = np.arange(chirp_frames, dtype=np.float32) / samplerate
+    chirp = (0.25 * np.sin(2 * np.pi * (500.0 * t + 3000.0 * t * t / 0.08))).astype(np.float32)
+    emitted = np.zeros(duration_frames, dtype=np.float32)
+    emitted[blocksize : blocksize + chirp_frames] = chirp
+    recorded = np.zeros(duration_frames, dtype=np.float32)
+    cursor = 0
+
+    def callback(indata, outdata, frames, _time, _status):
+        nonlocal cursor
+        end = min(cursor + frames, duration_frames)
+        count = end - cursor
+        outdata.fill(0.0)
+        if count:
+            outdata[:count, 0] = emitted[cursor:end]
+            recorded[cursor:end] = indata[:count].mean(axis=1)
+        cursor = end
+
+    with sd.Stream(
+        device=(input_device, output_device),
+        samplerate=samplerate,
+        blocksize=blocksize,
+        channels=(1, 1),
+        dtype="float32",
+        callback=callback,
+    ):
+        deadline = time.monotonic() + 2.5
+        while cursor < duration_frames and time.monotonic() < deadline:
+            time.sleep(0.02)
+    correlation = np.correlate(recorded, chirp, mode="valid")
+    detected = int(np.argmax(np.abs(correlation)))
+    emitted_at = blocksize
+    if detected <= emitted_at:
+        raise RuntimeError("Loopback chirp was not detected after emission; check the selected loopback input.")
+    return 1000.0 * (detected - emitted_at) / samplerate
 
 
 def print_capture_instructions(noise_seconds: float) -> None:
